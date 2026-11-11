@@ -83,6 +83,11 @@ def _fmt_pct(n) -> str:
         return str(n)
 
 
+def _article(n: int) -> str:
+    """"a" or "an" for a month count read aloud — "an 11-month", "a 6-month"."""
+    return "an" if n in (8, 11, 18) or 80 <= n <= 89 else "a"
+
+
 def _fmt_long(d: date | None) -> str:
     # Build the no-leading-zero day from the date's integer fields instead of the
     # glibc/BSD-only "%-d" strftime code, which raises ValueError on Windows.
@@ -475,14 +480,7 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
     # cell, and the injury FAQ's assigned-policy bullet.
     has_ddd = calc.has_ddd_insurance(ed.uses_of_funds if ed else None)
 
-    # Deal Summary & Policy Compliance coversheet (page 1). Runs on the same
-    # LTC / cash flow figures the memo body reports, so the checklist can
-    # never disagree with the sections behind it.
     credit_text = _credit_text(ed, date.today())
-    compliance = calc.calc_policy_compliance(
-        ltc=ltc, cf=cf, mat_fmt=_fmt_long(terms.mat),
-        has_maturity=bool(terms.mat), has_ddd=has_ddd,
-    )
 
     amort_for_tpl = amort or {"rows": [], "interest": 0, "balloon": 0, "months": 0}
 
@@ -512,6 +510,20 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
     else:
         rep_rows, rep_totals = [], {}
 
+    # Rule 22: every balloon claim in the memo is read off the schedule above,
+    # not asserted. The coversheet runs on the same classification, so page 1
+    # can never describe a structure the Section X table contradicts.
+    repay = calc.classify_repayment(rep_rows)
+
+    # Deal Summary & Policy Compliance coversheet (page 1). Runs on the same
+    # LTC / cash flow figures the memo body reports, so the checklist can
+    # never disagree with the sections behind it.
+    compliance = calc.calc_policy_compliance(
+        ltc=ltc, cf=cf, mat_fmt=_fmt_long(terms.mat),
+        has_maturity=bool(terms.mat), has_ddd=has_ddd,
+        is_balloon=repay["is_balloon"],
+    )
+
     context = {
         "logo": _LOGO_PATH.read_text().strip(),
         "name": terms.name or "[Borrower Name]",
@@ -531,6 +543,13 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
         "md_fmt": _fmt_short(date.today()),
         "loan_type": terms.loan_type,
         "months": calc.loan_term_months(ed, amort),
+        # Section II keeps its language VERBATIM on a balloon deal, the "a
+        # 11-month" included (Lauren, 2026-06-19, reaffirmed 2026-11-11) — a
+        # balloon memo must come out byte-identical to the pre-rule-22 one.
+        # Only a deal that does NOT balloon reaches Section II's new sentence,
+        # and that one takes the article the term actually reads aloud.
+        "months_article": ("a" if repay["is_balloon"]
+                           else _article(calc.loan_term_months(ed, amort))),
         "loan_money": _money(loan),
         "salary_money": _money(salary),
         "guar_basis_money": _money(guar_basis),
@@ -549,6 +568,10 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
         "compliance_html": _compliance_rows_html(compliance["rows"]),
         "exceptions_html": _exceptions_html(compliance),
         "has_ddd": has_ddd,
+        # Rule 22: balloon vs. amortizing wording for the coversheet Term and
+        # Repayment cells, Section I, Section II's action request, Section III's
+        # Amortization Schedule / Balloon at Maturity rows, and Section X.
+        "repay": repay,
         # Rule 20: college mode swaps Section IV's FAQ and the "Professional"
         # phrasing for college language. Underwriter-set only.
         "is_college": bool(terms.is_college),

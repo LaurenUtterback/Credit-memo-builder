@@ -14,7 +14,7 @@ import pytest
 
 from app.models import (
     Extraction, LineItem, DealTerms, UsesOfFunds, DisbursementItem,
-    DebtScheduleRow,
+    DebtScheduleRow, RepaymentRow,
 )
 from app import calculations as calc
 from app import memo as memo_service
@@ -1388,3 +1388,120 @@ def test_word_export_has_repeating_page_footer(alvarado):
     assert ".pg-footer{display:none !important;}" in doc
     # no stray UTF-8 replacement chars (em dash etc. encoded cleanly)
     assert "�" not in doc
+
+
+# --- Rule 22: amortization is READ from the schedule, never asserted --------
+# Before this rule the memo hardcoded "Balloon" / "Balloon at Maturity: Yes" in
+# seven places. A facility repaying in six level installments, with nothing
+# oversized at maturity, printed as a balloon loan directly above its own
+# amortizing table. A facility balloons when its LAST payment is materially
+# larger than the ones before it; zero-total rows are deferral months, not
+# payments. With no schedule at all the memo keeps saying balloon, which is the
+# default structure of every South River athlete facility.
+
+_INSTALLMENT_TERMS = dict(
+    name="Test Borrower", team="Test Team", league="MLB", sport="baseball",
+    loan=225_000, rate=15, fee=4, salary=4_450_000,
+    fund=date(2026, 11, 1), mat=date(2027, 10, 1),
+)
+
+
+def _installment_schedule():
+    """Five deferral months, then six level installments that fully amortize."""
+    rows = [RepaymentRow(date=d, interest=0, principal=0, total=0)
+            for d in ("1-Dec-26", "1-Jan-27", "1-Feb-27", "1-Mar-27", "1-Apr-27")]
+    rows += [
+        RepaymentRow(date="1-May-27", interest=17_511, principal=24_201, total=41_712),
+        RepaymentRow(date="1-Jun-27", interest=2_594, principal=39_119, total=41_712),
+        RepaymentRow(date="1-Jul-27", interest=2_021, principal=39_691, total=41_712),
+        RepaymentRow(date="1-Aug-27", interest=1_576, principal=40_137, total=41_712),
+        RepaymentRow(date="1-Sep-27", interest=1_057, principal=40_655, total=41_712),
+        RepaymentRow(date="1-Oct-27", interest=515, principal=41_197, total=41_712),
+    ]
+    return rows
+
+
+def test_classify_repayment_without_a_schedule_stays_balloon():
+    for rows in ([], None):
+        assert calc.classify_repayment(rows)["is_balloon"] is True
+
+
+def test_classify_repayment_interest_only_then_balloon():
+    sched = calc.calc_repayment_schedule(225_000, 15, date(2026, 11, 1),
+                                         date(2027, 10, 1))
+    r = calc.classify_repayment(sched["rows"])
+    assert r["is_balloon"] is True
+    assert r["amort_label"] == "Balloon"
+    assert r["balloon_yn"] == "Yes"
+
+
+def test_classify_repayment_level_installments_is_not_a_balloon():
+    r = calc.classify_repayment([
+        {"date": x.date, "interest": x.interest, "principal": x.principal,
+         "total": x.total} for x in _installment_schedule()])
+    assert r["is_balloon"] is False
+    # the five $0 deferral rows are not payments
+    assert r["installments"] == 6
+    assert r["amort_label"] == "Monthly installments (May through October 2027)"
+    assert r["balloon_yn"] == "No"
+    assert "six monthly installments" in r["lead"]
+
+
+def test_classify_repayment_partial_amortization_with_a_lump_is_a_balloon():
+    rows = [{"date": f"1-{m}-27", "interest": 1_000, "principal": 5_000,
+             "total": 6_000} for m in ("Jan", "Feb", "Mar", "Apr", "May")]
+    rows.append({"date": "1-Jun-27", "interest": 1_000, "principal": 200_000,
+                 "total": 201_000})
+    assert calc.classify_repayment(rows)["is_balloon"] is True
+
+
+def test_classify_repayment_spans_two_calendar_years():
+    rows = [{"date": "1-Nov-27", "interest": 500, "principal": 5_000, "total": 5_500},
+            {"date": "1-Dec-27", "interest": 500, "principal": 5_000, "total": 5_500},
+            {"date": "1-Jan-28", "interest": 500, "principal": 5_000, "total": 5_500}]
+    r = calc.classify_repayment(rows)
+    assert r["amort_label"] == "Monthly installments (November 2027 through January 2028)"
+
+
+def test_render_html_amortizing_deal_drops_every_balloon_claim():
+    ed = Extraction(repayment_schedule=_installment_schedule())
+    html = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), ed, [])
+
+    assert "Amortization Schedule</td><td>Monthly installments" in html
+    assert "Balloon at Maturity</td><td>No</td>" in html
+    assert "11-month term" in html
+    assert "structured to mature on" in html
+    assert "Lender to provide an <strong>11</strong>-month amortizing loan" in html
+    assert "six monthly installments" in html
+    assert "Matures October 1, 2027" in html          # coversheet structure row
+
+    # "Balloon at Maturity" survives as the ROW LABEL and nowhere else.
+    assert html.count("alloon") == 1
+    assert "Balloon at Maturity</td>" in html
+
+
+def test_render_html_balloon_deal_is_unchanged():
+    html = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), None, [])
+
+    assert "Amortization Schedule</td><td>Balloon</td>" in html
+    assert "Balloon at Maturity</td><td>Yes</td>" in html
+    assert "11-month balloon" in html
+    assert "structured to balloon in" in html
+    assert "repaid as a single balloon at maturity" in html
+    # Section II verbatim, byte for byte, including the article.
+    assert ("Lender to provide a <strong>11</strong>-month full balloon loan; "
+            "all principal and interest due at maturity") in html
+    assert "Balloon at maturity October 1, 2027" in html   # coversheet row
+
+
+def test_action_request_article_only_corrected_on_a_non_balloon_deal():
+    # Section II keeps its language verbatim on a balloon deal — the "a
+    # 11-month" included (Lauren, 2026-06-19, reaffirmed 2026-11-11).
+    balloon = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), None, [])
+    assert "Lender to provide a <strong>11</strong>-month full balloon loan" in balloon
+    assert "Lender to provide an <strong>11</strong>" not in balloon
+
+    # The non-balloon sentence is new wording, so it reads correctly.
+    ed = Extraction(repayment_schedule=_installment_schedule())
+    amortizing = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), ed, [])
+    assert "Lender to provide an <strong>11</strong>-month amortizing loan" in amortizing

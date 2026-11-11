@@ -284,6 +284,38 @@ never silently.
       form it finds. Without that a compound-surname borrower silently loses
       the Spotrac salary prefill and the Section V narrative.
 
+22. AMORTIZATION IS READ FROM THE SCHEDULE, NEVER ASSERTED (Lauren,
+    2026-11-11). The memo used to hardcode a balloon in SEVEN places — the
+    coversheet Term and Repayment cells, the coversheet "Maturity within
+    guaranteed term" row, Section I's "structured to balloon in", Section II's
+    action request, Section III's Amortization Schedule / Balloon at Maturity
+    rows, and Section X's lead-in and fine print. A facility repaying in six
+    level monthly installments printed as a balloon loan sitting directly
+    above its own amortizing table. `calc.classify_repayment` now
+    reads the Section X schedule — the one captured from the deal documents
+    when they carry one, otherwise `calc_repayment_schedule`'s computed
+    fallback — and returns the wording all eight spots use, so no two sections
+    can describe different structures.
+    * A facility BALLOONS when its last payment is at least
+      `BALLOON_STEP_UP` (1.5x) the median of the payments before it. That is
+      the practical test and it still catches a partially amortizing loan
+      carrying a real lump at maturity, which a "final principal vs. total
+      principal" test would wave through.
+    * Rows with a zero total are DEFERRAL months, not payments, and are left
+      out of the comparison and the installment count. A schedule whose
+      first five rows are $0 (an off-season deferral) reports six
+      installments, not eleven.
+    * With fewer than two actual payments, the single payment IS the balloon.
+      With NO schedule at all the memo keeps saying balloon — the default
+      structure of every South River athlete facility, and what the computed
+      fallback builds. Existing balloon deals render exactly as before.
+    * SECTION II IS EXEMPT ON A BALLOON DEAL. Its language stays verbatim,
+      the "a 11-month" included (Lauren, 2026-06-19, reaffirmed 2026-11-11):
+      a balloon memo renders byte-identical to the pre-rule-22 one. Only a
+      deal that does NOT balloon reaches the new sentence ("an 11-month
+      amortizing loan; ... due by maturity"), which takes the correct
+      article. Do not "fix" the article on the balloon path.
+
 
 The Alvarado reference deal: $12,267,600 assets, $10,373,361 total liabilities,
 $1,894,239 net worth, facility (incl. interest) $2,703,754, LTC 27.8%.

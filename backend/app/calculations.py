@@ -264,6 +264,120 @@ def calc_repayment_schedule(principal: float, rate: float,
 
 # --- Facility total --------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Rule 22: the memo reads the facility's amortization off its own schedule.
+# ---------------------------------------------------------------------------
+
+BALLOON_STEP_UP = 1.5   # a final payment this many x the earlier ones balloons
+
+_SCHED_DATE_RE = re.compile(r"^(\d{1,2})[-/\s]([A-Za-z]{3,9})[-/\s](\d{2}|\d{4})$")
+_MONTH_ABBR = {m: i + 1 for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun",
+     "jul", "aug", "sep", "oct", "nov", "dec"))}
+_COUNT_WORDS = ("", "one", "two", "three", "four", "five", "six", "seven",
+                "eight", "nine", "ten", "eleven", "twelve")
+
+
+def _parse_sched_date(raw) -> Optional[date]:
+    """A Section X payment date, which the schedules write as "1-May-27"."""
+    s = str(raw or "").strip()
+    if (mt := _SCHED_DATE_RE.match(s)):
+        mon = _MONTH_ABBR.get(mt.group(2)[:3].lower())
+        if not mon:
+            return None
+        yr = int(mt.group(3))
+        yr += 2000 if yr < 100 else 0
+        try:
+            return date(yr, mon, int(mt.group(1)))
+        except ValueError:
+            return None
+    return _parse_loose_date(s)
+
+
+def _pay_window(first: Optional[date], last: Optional[date]) -> str:
+    if not (first and last):
+        return ""
+    if first.year == last.year:
+        return (f" ({first.strftime('%B')} through "
+                f"{last.strftime('%B')} {first.year})")
+    return (f" ({first.strftime('%B')} {first.year} through "
+            f"{last.strftime('%B')} {last.year})")
+
+
+def classify_repayment(rows) -> dict:
+    """Decide whether the facility actually balloons, from its own schedule.
+
+    Rule 22 (Lauren, 2026-11-11). The memo used to ASSERT a balloon in seven
+    places regardless of the deal: a facility repaying in six level monthly
+    installments still printed "Amortization Schedule: Balloon / Balloon at
+    Maturity: Yes" directly above its own amortizing table.
+
+    A facility balloons when its LAST payment is materially larger than the
+    ones before it (``BALLOON_STEP_UP``). That is the practical test and it
+    still catches a partially amortizing loan carrying a real lump at
+    maturity, which a "final principal vs. total principal" test would miss.
+    Rows with a zero total are deferral months, not payments, so they are not
+    part of the comparison.
+
+    With fewer than two actual payments there is nothing to compare and the
+    single payment IS the balloon. With NO schedule at all (the documents
+    carried none and the terms don't support the computed fallback) the memo
+    keeps saying balloon — the default structure of every South River athlete
+    facility, and what ``calc_repayment_schedule`` builds.
+
+    ``rows`` is the Section X schedule: dicts of {date, interest, principal,
+    total}. Returns the wording the memo uses in all seven places, so the
+    coversheet, Section I, II, III and X can never disagree with each other.
+    """
+    paid = [r for r in (rows or []) if (r.get("total") or 0) > 0]
+    first = _parse_sched_date(paid[0].get("date")) if paid else None
+    last = _parse_sched_date(paid[-1].get("date")) if paid else None
+
+    if len(paid) < 2:
+        is_balloon = True
+    else:
+        final = paid[-1].get("total") or 0
+        earlier = sorted((r.get("total") or 0) for r in paid[:-1])
+        median = earlier[len(earlier) // 2]
+        is_balloon = median <= 0 or final >= median * BALLOON_STEP_UP
+
+    if is_balloon:
+        return {
+            "is_balloon": True,
+            "installments": len(paid),
+            "term_word": "balloon",
+            "cell": "Balloon at maturity",
+            "amort_label": "Balloon",
+            "balloon_yn": "Yes",
+            "structure_verb": "balloon in",
+            "action_clause": ("-month full balloon loan; all principal and "
+                              "interest due at maturity"),
+            "lead": ("Interest is paid monthly; the principal is repaid as a "
+                     "single balloon at maturity."),
+            "fine_clause": ("principal due as a balloon at maturity via "
+                            "payroll sweep"),
+        }
+
+    n = len(paid)
+    count = _COUNT_WORDS[n] if n < len(_COUNT_WORDS) else str(n)
+    begins = f" beginning {_long_date(first)}" if first else ""
+    return {
+        "is_balloon": False,
+        "installments": n,
+        "term_word": "term",
+        "cell": "Monthly installments",
+        "amort_label": f"Monthly installments{_pay_window(first, last)}",
+        "balloon_yn": "No",
+        "structure_verb": "mature on",
+        "action_clause": ("-month amortizing loan; all principal and interest "
+                          "due by maturity"),
+        "lead": (f"Interest accrues from funding; principal and interest are "
+                 f"repaid in {count} monthly installments{begins}."),
+        "fine_clause": (f"principal and interest amortized in {count} monthly "
+                        f"installments via payroll sweep"),
+    }
+
+
 def facility_total(ed: Optional[Extraction], amort: Optional[dict], loan: float) -> float:
     """Facility amount due = loan + interest.
 
@@ -881,7 +995,8 @@ STANDARD_MITIGANTS_NO_DDD = (
 
 def calc_policy_compliance(*, ltc: float, cf: dict,
                            mat_fmt: str, has_maturity: bool,
-                           has_ddd: bool = True) -> dict:
+                           has_ddd: bool = True,
+                           is_balloon: bool = True) -> dict:
     """Build the Deal Summary & Policy Compliance coversheet checklist.
 
     Each row is {label, req, actual, status} with status "pass" | "exc" | "na".
@@ -922,8 +1037,14 @@ def calc_policy_compliance(*, ltc: float, cf: dict,
         "pass" if ltc <= LTC_MAX_PCT else "exc")
 
     # 2. Structure.
-    add("Maturity within guaranteed term", "Required",
-        f"Balloon at maturity {mat_fmt}" if has_maturity else "Maturity not set",
+    # Rule 22: the structure row reports what the schedule actually does.
+    if not has_maturity:
+        structure = "Maturity not set"
+    elif is_balloon:
+        structure = f"Balloon at maturity {mat_fmt}"
+    else:
+        structure = f"Matures {mat_fmt}"
+    add("Maturity within guaranteed term", "Required", structure,
         "pass" if has_maturity else "na")
 
     # 3-7. Structural requirements satisfied through the loan documents —
