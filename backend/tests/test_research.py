@@ -8,8 +8,10 @@ now reads whatever player page it lands on via _read_player_page; these lock
 that helper's league check and chrome-trimming.
 """
 
-from app.research import (_core_tokens, _pick_wiki_title, _read_player_page,
-                          _search_names, _surname_tokens, _SPOTRAC_MAX_CHARS)
+from app.research import (_browser_ua, _BROWSER_UA_MIN_MAJOR, _core_tokens,
+                          _looks_blocked, _pick_wiki_title,
+                          _read_player_page, _search_names,
+                          _surname_tokens, _SPOTRAC_MAX_CHARS)
 
 
 class _FakePage:
@@ -164,3 +166,117 @@ def test_wiki_hits_are_judged_against_the_query_that_found_them():
     hits = [{"title": "Mateo Rivas"}]
     assert _pick_wiki_title(hits, "Mateo Rivas Delgado")[0] is None
     assert _pick_wiki_title(hits, "Mateo Rivas")[0] == "Mateo Rivas"
+
+
+# --- The browser UA Spotrac is shown -----------------------------------
+#
+# 2026-12-02: the UA was pinned at Chrome/126 and Spotrac's edge had begun
+# answering it with a 403 "Update Your Browser" page carrying no player
+# links. To spotrac_lookup that was a clean no-result, so EVERY salary, team
+# and remaining-value cross-check quietly fell back to the documents with
+# nothing in the log to say why. The UA now tracks the launched Chromium.
+
+
+class _FakeBrowser:
+    def __init__(self, version):
+        self.version = version
+
+
+class _FakeResponse:
+    def __init__(self, status):
+        self.status = status
+
+
+class _TitledPage:
+    def __init__(self, title):
+        self._title = title
+
+    def title(self):
+        return self._title
+
+
+def test_the_ua_carries_the_launched_browsers_own_version():
+    ua = _browser_ua(_FakeBrowser("148.0.7778.96"))
+    assert "Chrome/148.0.0.0" in ua
+    assert "Headless" not in ua
+
+
+def test_the_ua_never_claims_a_version_spotrac_rejects():
+    # An old Chromium must not bring the 403 back: the string is floored.
+    ua = _browser_ua(_FakeBrowser("126.0.6478.61"))
+    assert f"Chrome/{_BROWSER_UA_MIN_MAJOR}.0.0.0" in ua
+
+
+def test_an_unreadable_browser_version_still_yields_a_usable_ua():
+    ua = _browser_ua(_FakeBrowser(None))
+    assert f"Chrome/{_BROWSER_UA_MIN_MAJOR}.0.0.0" in ua
+
+
+def test_a_403_is_recognized_as_a_block():
+    assert _looks_blocked(_FakeResponse(403), _TitledPage("Search"))
+
+
+def test_the_update_your_browser_wall_is_recognized_as_a_block():
+    assert _looks_blocked(_FakeResponse(200),
+                          _TitledPage("Update Your Browser — Spotrac"))
+
+
+def test_a_real_search_page_is_not_a_block():
+    assert not _looks_blocked(_FakeResponse(200), _TitledPage("Search"))
+
+
+# --- The page must belong to the BORROWER ------------------------------
+#
+# 2026-12-02: the league segment was the only identity test, and Spotrac's
+# search page lists trending players in the same `a[href*='/player/']` shape
+# as its results. A borrower whose own page was not among them could be
+# matched to any same-league player sharing ONE surname token — a four-token
+# Dominican legal name returned a different MLB pitcher who shared only the
+# maternal surname, which would have cross-checked the memo against his cap
+# hit. No page at all is the safe outcome: it falls back to the documents.
+
+_STRANGER = ("HOME NFL NBA MLB Trending\n"
+             "Framber Valdez\nDetroit Tigers, Starting Pitcher\n"
+             "Contract Details\n2027 PAYROLL SALARY $42,826,679")
+
+
+def test_a_same_league_stranger_sharing_one_surname_is_rejected():
+    page = _FakePage(
+        "https://www.spotrac.com/mlb/player/_/id/1/framber-valdez", _STRANGER)
+    assert _read_player_page(page, "Ketel Ricardo Marte Valdez", "mlb") is None
+
+
+def test_the_borrowers_own_page_is_still_read():
+    body = ("HOME NFL NBA MLB Trending\n"
+            "Ketel Marte\nArizona Diamondbacks, Second Base\n"
+            "Contract Details\n2027 CAP HIT $16,400,000")
+    page = _FakePage(
+        "https://www.spotrac.com/mlb/player/_/id/2/ketel-marte", body)
+    got = _read_player_page(page, "Ketel Ricardo Marte Valdez", "mlb")
+    assert got is not None
+    assert "16,400,000" in got[0]
+
+
+def test_a_page_naming_the_athlete_only_in_its_url_is_accepted():
+    # Spotrac's slug carries the common name even when the body text the
+    # trim lands on does not repeat it.
+    body = "Contract Details\n2027 CAP HIT $16,400,000"
+    page = _FakePage(
+        "https://www.spotrac.com/mlb/player/_/id/2/ketel-marte", body)
+    assert _read_player_page(page, "Ketel Ricardo Marte Valdez", "mlb")
+
+
+def test_a_strangers_page_is_rejected_even_when_its_chrome_names_the_borrower():
+    """The defect Lauren's 2026-12-02 re-pull caught on screen.
+
+    Spotrac player pages carry trending / related-player chrome, so the
+    BORROWER's name can appear on a stranger's page. Judging identity on the
+    body text accepted Framber Valdez's page for Ketel Marte. The slug names
+    one player and nobody else.
+    """
+    body = ("HOME NFL NBA MLB\nTrending: Ketel Marte / Shohei Ohtani\n"
+            "Framber Valdez\nDetroit Tigers, Starting Pitcher\n"
+            "Contract Details\n2027 PAYROLL SALARY $42,826,679")
+    page = _FakePage(
+        "https://www.spotrac.com/mlb/player/_/id/27984/framber-valdez", body)
+    assert _read_player_page(page, "Ketel Ricardo Marte Valdez", "mlb") is None

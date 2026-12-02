@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -34,11 +35,32 @@ logger = logging.getLogger(__name__)
 # Wikimedia asks API clients to identify themselves; fake browser UAs are blocked.
 _WIKI_UA = "CreditMemoBuilder/1.0 (South River Capital; lauren@southrivercapital.com)"
 
-# Spotrac's CloudFront rules block anything advertising itself as headless.
-_BROWSER_UA = (
+# Spotrac's CloudFront rules block anything advertising itself as headless —
+# and, since 2026, anything whose Chrome version is too OLD: a pinned UA goes
+# stale and starts drawing a 403 "Update Your Browser — Spotrac" interstitial
+# with no player links on it. That is a CLEAN no-result to the caller, so it
+# silently demoted every salary/team/league cross-check to the documents
+# instead of raising (found 2026-12-02; the pinned Chrome/126 had gone stale,
+# Chrome/131 was blocked too, Chrome/140 passed). Never pin the version again:
+# build the UA from the Chromium Playwright actually launched, so it moves up
+# with every `playwright install`.
+_BROWSER_UA_TEMPLATE = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
 )
+# Floor, so an old pinned Chromium cannot bring the 403 back. Claiming a newer
+# version than the engine is fine: Spotrac's gate reads the string only.
+_BROWSER_UA_MIN_MAJOR = 140
+
+
+def _browser_ua(browser) -> str:
+    """A real-browser UA carrying the launched Chromium's own major version."""
+    try:
+        major = int(str(browser.version).split(".")[0])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        major = _BROWSER_UA_MIN_MAJOR
+    return _BROWSER_UA_TEMPLATE.format(
+        major=max(major, _BROWSER_UA_MIN_MAJOR))
 
 _SPOTRAC_SEARCH = "https://www.spotrac.com/search?q={query}"
 
@@ -225,23 +247,79 @@ def wiki_lookup(name: str, sport: str | None) -> tuple[str | None, str | None]:
     return text[:_WIKI_MAX_CHARS], url
 
 
+def _alpha_tokens(value: str) -> list[str]:
+    """Lowercased alphabetic runs — the one spelling both sides compare on.
+
+    A hyphenated surname is ONE name token ("two-rivers") but TWO slug
+    tokens ("...-two-rivers"), so both sides are split the same way and a
+    multi-part name matches when every part is present.
+    """
+    return [t for t in re.split(r"[^a-z]+", value.lower()) if len(t) >= 2]
+
+
+def _url_name_tokens(url: str) -> list[str]:
+    """The name tokens in a Spotrac player URL's trailing slug.
+
+    Player URLs end in the COMMON name:
+    `/mlb/player/_/id/27984/framber-valdez` -> ["framber", "valdez"].
+    """
+    slug = url.rstrip("/").rsplit("/", 1)[-1].split("?")[0]
+    return _alpha_tokens(slug)
+
+
+def _names_the_athlete(text_lower: str, url: str, name: str) -> bool:
+    """Does this player page actually belong to the borrower?
+
+    JUDGED ON THE URL SLUG, never on the page text. The body carries site
+    chrome — trending players, related players, league nav — so a borrower's
+    own name can appear on a COMPLETE STRANGER's page: the first version of
+    this check read the whole body and duly accepted Framber Valdez's page
+    for Ketel Marte, because the chrome happened to name Marte (Lauren's
+    2026-12-02 re-pull caught it on screen). The slug names one player and
+    nobody else.
+
+    The borrower's given name and at least one surname must both be in the
+    slug. A page whose URL carries no name slug falls back to the page's
+    own opening lines (the player header), never the whole body.
+
+    A wrong page is far worse than no page: no page falls back to the
+    documents, which is the designed backup.
+    """
+    tokens = _url_name_tokens(url)
+    if not tokens:
+        tokens = _alpha_tokens(text_lower[:300])
+
+    def present(part: str) -> bool:
+        parts = _alpha_tokens(part)
+        return bool(parts) and all(p in tokens for p in parts)
+
+    core = _core_tokens(name)
+    return present(core[0]) and any(present(s) for s in _surname_tokens(name))
+
+
 def _read_player_page(page, name: str,
                       slug: str | None) -> tuple[str, str] | None:
-    """(page_text, url) of the player page currently loaded, or None when the
-    URL's league segment says this is a different athlete than the borrower.
+    """(page_text, url) of the player page currently loaded, or None when it
+    is a different athlete than the borrower.
 
-    Player URLs are league-scoped (spotrac.com/<league>/player/...); when we
-    know the borrower's league, a mismatch means a same-surname stranger.
+    Two tests, both of which a stranger must fail: player URLs are
+    league-scoped (spotrac.com/<league>/player/...), so a mismatch there is
+    someone else's page; and the page must NAME the borrower
+    (`_names_the_athlete`).
     """
     if slug and f"/{slug}/" not in page.url:
         return None
     text = page.inner_text("body")
+    lowered = text.lower()
+    if not _names_the_athlete(lowered, page.url, name):
+        logger.info("Spotrac page %s does not name %s — not the borrower",
+                    page.url, name)
+        return None
     # Skip the site chrome (nav / trending lists) at the top of the body; the
     # player content starts at their name or the "Contract Details" tab strip.
     # The page prints the COMMON name, so look for the core name (no middle
     # initial / suffix) and, for a compound surname, the given name plus the
     # first surname — never the extracted legal name as written.
-    lowered = text.lower()
     core = _core_tokens(name)
     forms = [" ".join(core)]
     if len(core) >= 3:
@@ -249,6 +327,22 @@ def _read_player_page(page, name: str,
     start = max([lowered.find(f) for f in forms]
                 + [lowered.find("contract details")])
     return text[max(start, 0):][:_SPOTRAC_MAX_CHARS], page.url
+
+
+def _looks_blocked(response, page) -> bool:
+    """True when Spotrac served its bot / old-browser wall instead of content.
+
+    The wall is an ordinary page carrying no player links, so without this
+    check a block is indistinguishable from "no such player" and the whole
+    cross-check degrades in silence.
+    """
+    if response is not None and response.status == 403:
+        return True
+    try:
+        title = (page.title() or "").lower()
+    except Exception:  # noqa: BLE001 - reading a title must never break research
+        return False
+    return "update your browser" in title or title.startswith("error")
 
 
 def spotrac_lookup(name: str, league: str | None,
@@ -265,16 +359,32 @@ def spotrac_lookup(name: str, league: str | None,
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            ctx = browser.new_context(user_agent=_BROWSER_UA, locale="en-US")
+            ctx = browser.new_context(user_agent=_browser_ua(browser),
+                                      locale="en-US")
             page = ctx.new_page()
             # Spotrac indexes the COMMON name; searching the extracted legal
             # one ("Joey E. Porter Jr.") can return nothing at all
             # (2026-09-02, a real deal). Try the name as extracted, then
             # without the middle initial, then without the suffix.
             for query in _search_names(name):
-                page.goto(_SPOTRAC_SEARCH.format(query=query.replace(" ", "%20")),
-                          wait_until="domcontentloaded", timeout=45000)
+                resp = page.goto(
+                    _SPOTRAC_SEARCH.format(query=query.replace(" ", "%20")),
+                    wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2500)
+                # BLOCKED is not "no such player": say so in the log, and stop
+                # — every other query would hit the same wall.
+                if _looks_blocked(resp, page):
+                    logger.warning(
+                        "Spotrac BLOCKED the request for %s (HTTP %s, page "
+                        "%r) — its edge rules are rejecting the browser UA, "
+                        "almost always because the Chromium behind Playwright "
+                        "has gone stale. Run `playwright install chromium` "
+                        "from a PLAIN terminal, or raise "
+                        "_BROWSER_UA_MIN_MAJOR. Salary, team and league fall "
+                        "back to the documents.",
+                        name, resp.status if resp else "?",
+                        (page.title() or "")[:60])
+                    return None, None
                 # A single-match search redirects STRAIGHT to the player page —
                 # no result links to click (seen 2026-08-20 on a real deal: the
                 # old link-hunt found nothing and the whole lookup silently
@@ -311,6 +421,17 @@ def spotrac_lookup(name: str, league: str | None,
                     for cand in tier:
                         if cand not in ordered:
                             ordered.append(cand)
+
+                # Say what the search actually offered. Spotrac's search page
+                # also carries trending/nav players in this same link shape,
+                # so "no player page" can mean the borrower was never among
+                # the results at all — which the log could not distinguish
+                # from a failed read before (2026-12-02).
+                logger.info(
+                    "Spotrac search %r -> %d player link(s), %d matching a "
+                    "surname; trying %s",
+                    query, len(candidates), len(matches),
+                    [c["text"][:40] for c in ordered[:4]] or "none")
 
                 for cand in ordered[:4]:
                     page.goto(cand["href"], wait_until="domcontentloaded",
@@ -399,9 +520,19 @@ if __name__ == "__main__":
     #   python -m app.research <name> [league] [sport]
     # Prints one JSON line {"text": ..., "url": ...} to stdout (forced UTF-8 —
     # player pages carry accented names the Windows console codepage rejects).
+    #
+    # `-v` as the LAST argument streams the lookup's own log to stderr, which
+    # is how you find out whether a failed lookup was blocked, found nobody,
+    # or rejected the pages it found as a different athlete. stdout stays one
+    # clean JSON line either way, so the subprocess path is unaffected.
     sys.stdout.reconfigure(encoding="utf-8")
-    _name = sys.argv[1]
-    _league = sys.argv[2] if len(sys.argv) > 2 else ""
-    _sport = sys.argv[3] if len(sys.argv) > 3 else ""
+    _argv = sys.argv[1:]
+    if _argv and _argv[-1] == "-v":
+        _argv.pop()
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                            format="%(levelname)s %(name)s: %(message)s")
+    _name = _argv[0]
+    _league = _argv[1] if len(_argv) > 1 else ""
+    _sport = _argv[2] if len(_argv) > 2 else ""
     _text, _url = spotrac_lookup(_name, _league or None, _sport or None)
     print(json.dumps({"text": _text, "url": _url}))

@@ -500,6 +500,45 @@ from public sources gathered by `research.py`:
   real-browser UA (Spotrac's CloudFront 403s plain HTTP clients and the default
   HeadlessChrome UA). The API's web_search server tool is NOT available to
   subscription OAuth tokens — don't try to switch to it.
+  NEVER PIN THE UA's CHROME VERSION (2026-12-02): Spotrac's edge 403s a UA
+  whose Chrome major is too OLD as well, serving an "Update Your Browser —
+  Spotrac" page that carries no player links. To `spotrac_lookup` that was a
+  CLEAN no-result, so the pinned Chrome/126 had been silently demoting every
+  salary / remaining / team / league cross-check to the documents (the backup)
+  with nothing in the log to say why — the memo kept printing, just on the
+  contract's figures. `_browser_ua` now builds the string from the Chromium
+  Playwright actually launched (floored at `_BROWSER_UA_MIN_MAJOR`, currently
+  140 — Chrome/131 was blocked, 140 passed), so it moves up with every
+  `playwright install`; `_looks_blocked` logs a block AS a block and stops
+  rather than letting it pass for "no such player". Locked by
+  `tests/test_research.py`.
+  THE PAGE MUST NAME THE BORROWER (2026-12-02, found while verifying the
+  above). Spotrac's search page lists TRENDING players in the same
+  `a[href*='/player/']` shape as its results, so the candidate scrape picks
+  them up on any search. The only identity test was the URL's league
+  segment, which a same-league stranger passes — a four-token Dominican
+  legal name matched a different MLB pitcher sharing only the MATERNAL
+  surname, and the salary check would have run against HIS cap hit.
+  `_names_the_athlete` now requires the given name AND one surname before a
+  page is accepted, JUDGED ON THE URL SLUG (`/mlb/player/_/id/27984/
+  framber-valdez`), never on the page text. The first version read the body
+  and still accepted the stranger, because Spotrac player pages carry
+  trending / related-player chrome that NAMED THE BORROWER on someone
+  else's page — caught on screen in Lauren's re-pull the same day. The slug
+  names one player and nobody else. Name and slug are tokenized the same
+  way, so a hyphenated surname ("Two-Rivers") matches a slug's separate
+  parts. A wrong page is far worse than no page: no page falls back to the
+  documents, which is the designed backup, and every rejection is logged.
+  The search itself was fine all along — the borrower's own page turns up
+  on the compound-surname variant (rule 21's `_search_names`), two results
+  down from the strangers sharing his maternal surname. Locked by
+  `test_a_same_league_stranger_sharing_one_surname_is_rejected` /
+  `test_a_strangers_page_is_rejected_even_when_its_chrome_names_the_borrower`
+  / `test_the_borrowers_own_page_is_still_read`.
+  DIAGNOSING IT NEXT TIME: `python -m app.research "<name>" <league> <sport>
+  -v` streams the lookup's log to stderr — how many player links each query
+  returned, which candidates it tried, and whether each page was blocked,
+  league-mismatched or rejected as a different athlete.
 Research is best-effort: any failure keeps the document-derived
 `sponsorship_narrative` (and memo.py's one-line fallback below that). It must
 never make /api/extract fail.
