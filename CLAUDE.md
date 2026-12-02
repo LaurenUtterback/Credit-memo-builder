@@ -535,6 +535,29 @@ from public sources gathered by `research.py`:
   `test_a_same_league_stranger_sharing_one_surname_is_rejected` /
   `test_a_strangers_page_is_rejected_even_when_its_chrome_names_the_borrower`
   / `test_the_borrowers_own_page_is_still_read`.
+  A HYPHENATED SURNAME IS ONE SURNAME, SO WHAT PRECEDES IT IS A MIDDLE NAME
+  (2026-12-02, Lauren's NBA deal). The ID read "Devon Marcus Hale-Brooks";
+  Spotrac indexes him as "Devon Brooks". `_search_names` knew how to drop
+  INITIALS and a TRAILING surname but not a spelled-out MIDDLE NAME, so the
+  only variant it tried was "Devon Marcus" — the given name plus the middle
+  name — which returned four strangers named Marcus. Every result actually
+  naming him matched no surname at all (the log read "0 matching a surname")
+  and the lookup gave up, so salary, remaining, team AND league silently fell
+  back to the documents. A hyphen BINDS one surname, which settles the
+  ambiguity rule 21 otherwise leaves open: when the last core token is
+  hyphenated, the middle names come off instead of the surname, and each half
+  of the hyphen is then tried on its own, since an athlete commonly plays
+  under one of them. `_surname_tokens` yields the halves too (full form
+  first) or the right query would still match no candidate. The AMBIGUOUS
+  case is deliberately UNCHANGED: with no hyphen, "Mateo Rivas Delgado" could
+  be a middle name or a compound surname, so only "Mateo Rivas" is tried and
+  "Mateo Delgado" — a different person who really is named that — is not.
+  Widening the surnames does NOT widen who is accepted: `_names_the_athlete`
+  still demands the given name in the slug, so "Bobby Brooks" is rejected.
+  Locked by `test_a_hyphenated_surname_drops_the_middle_name_and_tries_each_half`
+  / `test_the_athlete_is_accepted_under_half_a_hyphenated_surname` /
+  `test_sharing_half_a_hyphenated_surname_is_not_enough` /
+  `test_an_unhyphenated_third_token_is_still_read_as_a_compound_surname`.
   DIAGNOSING IT NEXT TIME: `python -m app.research "<name>" <league> <sport>
   -v` streams the lookup's log to stderr — how many player links each query
   returned, which candidates it tried, and whether each page was blocked,

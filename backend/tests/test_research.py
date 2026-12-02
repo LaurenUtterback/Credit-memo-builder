@@ -142,8 +142,11 @@ def test_search_names_never_drops_the_first_surname():
 
 def test_surname_tokens_cover_both_halves_of_a_compound_surname():
     assert _surname_tokens("Mateo Rivas Delgado") == ["rivas", "delgado"]
+    # A hyphenated surname keeps the full form FIRST and adds each half, so a
+    # result naming the athlete under one of them still matches (2026-12-02).
+    assert _surname_tokens("Jalen A. Two-Rivers Jr.") == [
+        "two-rivers", "two", "rivers"]
     # Still never the suffix, and never the given name.
-    assert _surname_tokens("Jalen A. Two-Rivers Jr.") == ["two-rivers"]
     assert _surname_tokens("Jalen") == ["jalen"]
 
 
@@ -280,3 +283,47 @@ def test_a_strangers_page_is_rejected_even_when_its_chrome_names_the_borrower():
     page = _FakePage(
         "https://www.spotrac.com/mlb/player/_/id/27984/framber-valdez", body)
     assert _read_player_page(page, "Ketel Ricardo Marte Valdez", "mlb") is None
+
+
+# --- A hyphenated surname the athlete plays under half of ----------------
+#
+# 2026-12-02, Lauren's NBA deal. The ID reads "Devon Marcus Hale-Brooks";
+# Spotrac indexes him as "Devon Brooks". Only two queries were ever tried —
+# the full name, and "Devon Marcus", which is the given name plus the MIDDLE
+# name — so every result naming him matched no surname at all (the log read
+# "0 matching a surname") and the lookup gave up. The salary, remaining, team
+# and league checks all fell back to the documents.
+
+
+def test_a_hyphenated_surname_drops_the_middle_name_and_tries_each_half():
+    assert _search_names("Devon Marcus Hale-Brooks") == [
+        "Devon Marcus Hale-Brooks",   # as extracted, from the ID
+        "Devon Hale-Brooks",         # the middle name comes off
+        "Devon Hale",                # each half of the hyphen ...
+        "Devon Brooks",                # ... and this is how the NBA lists him
+    ]
+
+
+def test_an_unhyphenated_third_token_is_still_read_as_a_compound_surname():
+    # Nothing settles whether the middle token is a middle NAME or a first
+    # SURNAME, so only the conservative variant is tried — "Mateo Delgado"
+    # would be a different person who really is named that.
+    assert _search_names("Mateo Rivas Delgado") == [
+        "Mateo Rivas Delgado", "Mateo Rivas"]
+
+
+def test_the_athlete_is_accepted_under_half_a_hyphenated_surname():
+    body = ("HOME NBA\nDevon Brooks\nHarbor City Kings, Forward\n"
+            "Contract Details\n2027 CAP HIT $3,815,861")
+    page = _FakePage(
+        "https://www.spotrac.com/nba/player/_/id/0/devon-brooks", body)
+    assert _read_player_page(page, "Devon Marcus Hale-Brooks", "nba")
+
+
+def test_sharing_half_a_hyphenated_surname_is_not_enough():
+    # Widening the surnames must not hand the borrower a stranger's contract:
+    # the GIVEN name still has to be in the slug.
+    body = "HOME NBA\nBobby Brooks\nContract Details\n2027 CAP HIT $9,000,000"
+    page = _FakePage(
+        "https://www.spotrac.com/nba/player/_/id/1/bobby-brooks", body)
+    assert _read_player_page(page, "Devon Marcus Hale-Brooks", "nba") is None

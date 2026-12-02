@@ -133,9 +133,23 @@ def _surname_tokens(name: str) -> list[str]:
     A compound surname has two ("rivas", "delgado" for "Mateo Rivas Delgado"), and
     the sports world indexes the athlete under the FIRST one, so matching the
     last token alone would reject the very page we are looking for.
+
+    A HYPHENATED surname also yields each HALF (2026-12-02, Lauren's NBA deal:
+    the ID read "<given> <middle> <Hyphen-Ated>" and Spotrac indexes him under
+    the second half alone, so every result naming him matched no surname at
+    all and the search logged "0 matching a surname" — the lookup gave up and
+    the salary check fell back to the documents). The full hyphenated form stays
+    FIRST. Halves only widen which candidates are TRIED, never who is
+    accepted: `_names_the_athlete` still demands the given name as well, so a
+    stranger who merely shares half a hyphen is still rejected.
     """
     core = [t.rstrip(".") for t in _core_tokens(name)]
-    return core[1:] or core
+    out: list[str] = []
+    for token in (core[1:] or core):
+        for part in [token, *token.split("-")]:
+            if len(part) >= 2 and part not in out:
+                out.append(part)
+    return out
 
 
 def _search_names(name: str) -> list[str]:
@@ -153,6 +167,18 @@ def _search_names(name: str) -> list[str]:
     surname comes off last. Dropping the first surname instead ("Mateo Delgado")
     is deliberately NOT tried: strangers really are named that, and the
     league check would wave one of them through as the borrower.
+
+    A HYPHENATED last token changes that reading (2026-12-02, Lauren's NBA
+    deal: an ID reading "<given> <middle> <Hyphen-Ated>" against a Spotrac
+    page indexed under "<given> <Ated>"). A hyphen binds one surname, so a
+    token BEFORE it is a spelled-out MIDDLE NAME, not a first surname — and
+    the only variant tried was the given name plus the MIDDLE name, which
+    found four strangers sharing it and nothing else. When the last core
+    token is
+    hyphenated we therefore drop the middle names instead of the surname, then
+    try each half of the hyphen, since an athlete commonly plays under one of
+    them. The ambiguous case is UNCHANGED: with no hyphen to settle it,
+    "A B C" could be either, so only the conservative "A B" is tried.
     """
     name = " ".join(name.split())
     tokens = name.split()
@@ -161,7 +187,12 @@ def _search_names(name: str) -> list[str]:
     core = _core_parts(name)
     variants = [name, " ".join(no_initials), " ".join(no_suffix)]
     if len(core) >= 3:
-        variants.append(" ".join(core[:-1]))
+        if "-" in core[-1]:
+            variants.append(" ".join([core[0], core[-1]]))
+            variants.extend(" ".join([core[0], half])
+                            for half in core[-1].split("-") if len(half) >= 2)
+        else:
+            variants.append(" ".join(core[:-1]))
     out: list[str] = []
     for variant in variants:
         if variant and variant not in out:
