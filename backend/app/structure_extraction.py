@@ -439,22 +439,26 @@ def _verify_with_spotrac(ex: StructureExtraction) -> None:
             ex.salary_check = SalaryCheck(**build_salary_check(
                 ex.salary or 0, 0.0, url,
                 "Spotrac page could not be retrieved — verify the guaranteed "
-                "salary, team and league manually at spotrac.com."))
+                "salary, team and league manually at spotrac.com.",
+                doc_team=ex.team or "", doc_league=ex.league or ""))
             return
         parsed = _ask_spotrac(text, url, ex)
+        ex.spotrac_team = str(parsed.get("team") or "").strip()
+        ex.spotrac_league = str(parsed.get("league") or "").strip()
         ex.salary_check = SalaryCheck(**build_salary_check(
             ex.salary or 0,
             float(parsed.get("spotrac_salary") or 0),
             url,
             str(parsed.get("note") or "").strip(),
             str(parsed.get("season") or "").strip() or None,
+            doc_team=ex.team or "", spotrac_team=ex.spotrac_team,
+            doc_league=ex.league or "", spotrac_league=ex.spotrac_league,
         ))
-        ex.spotrac_team = str(parsed.get("team") or "").strip()
-        ex.spotrac_league = str(parsed.get("league") or "").strip()
     except Exception as exc:  # noqa: BLE001 - verification must never break extraction
         logging.getLogger(__name__).warning("Structure Spotrac check failed: %s", exc)
         ex.salary_check = SalaryCheck(**build_salary_check(
-            ex.salary or 0, 0.0, None, manual_note))
+            ex.salary or 0, 0.0, None, manual_note,
+            doc_team=ex.team or "", doc_league=ex.league or ""))
 
 
 def _debt_service_from_pfs(ex: StructureExtraction) -> None:

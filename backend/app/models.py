@@ -93,7 +93,24 @@ class DebtScheduleRow(BaseModel):
     #                      prints anywhere — no detail row, no footnote
     #                      mention, no credit-paragraph sentence. Use "zero"
     #                      instead when the memo should say "repaid in full".
+    #   "current"        — carry at the amount CURRENTLY DUE, which the
+    #                      underwriter states in ``balance`` (rule 25): a
+    #                      payoff quote, or principal plus interest accrued to
+    #                      the memo date. Nothing is rolled forward and the
+    #                      figure is never described as "reported"; the detail
+    #                      line and the credit paragraph both say what it is,
+    #                      from ``carried_note``.
     treatment: str = "roll"
+    # Why this row's balance is what it is, printed verbatim under the lender
+    # when treatment is "current" (rule 25). Underwriter-set, never extracted.
+    carried_note: str = ""
+    # Rule 27. This debt is NOT inside the page-1 summary liability it rolls
+    # into — a note taken after the statement date, or one the statement
+    # simply omits — so its carried balance is ADDED to that summary line
+    # instead of being shown as a breakdown of it. Default False: every
+    # scheduled debt is assumed to sit inside the summary line, which is what
+    # a PFS's own Schedules D/F/G describe. Underwriter-set, never extracted.
+    additive: bool = False
 
 
 class SalaryCheck(BaseModel):
@@ -127,6 +144,17 @@ class SalaryCheck(BaseModel):
     spotrac_url: Optional[str] = None
     verdict: str = "unavailable"
     note: str = ""                    # one-line plain-text explanation for the underwriter
+    # The team / league cross-check (Lauren, 2026-11-25 - the same check the
+    # Structure tab has run since 2026-08-14, brought onto the memo tab). These
+    # VERIFY the documents; unlike the salary they never supersede them, so
+    # Extraction.team / Extraction.league stay as the contract stated them and
+    # the underwriter takes Spotrac's value with the button beside the field.
+    spotrac_team: str = ""            # the current team as Spotrac lists it
+    spotrac_league: str = ""          # the league as Spotrac lists it
+    doc_team: str = ""                # the team the documents produced
+    doc_league: str = ""              # the league the documents produced
+    team_verdict: str = "unavailable"     # computed server-side (build_team_check)
+    league_verdict: str = "unavailable"   # same verdicts as `verdict`
 
 
 class Extraction(BaseModel):
@@ -228,7 +256,45 @@ class DealTerms(BaseModel):
                                       # Blank falls back to Extraction.contract_remaining.
     fund: Optional[date] = None       # funding date
     mat: Optional[date] = None        # maturity date
+    # Rule 18's maturity test. The last day the guaranteed contract runs, so
+    # the coversheet can actually CHECK that the facility matures inside the
+    # term instead of passing the row whenever a maturity exists. Blank leaves
+    # the row reporting the structure, as before. Where the contract states
+    # its end in words rather than a date ("the last day of the 2026 League
+    # Year"), enter the LATEST day consistent with that wording and put the
+    # wording in ``contract_end_note`` — the test then never fires on a
+    # guessed day, and the coversheet prints the words, not the guess.
+    contract_end: Optional[date] = None
+    contract_end_note: str = ""
+
+    # Rule 28. Section VI's own words, when the deal needs more than the
+    # standard sentences: ``uses_lead`` replaces the line ABOVE the
+    # disbursement table ("The funds are being used for off-season training
+    # and business expenses.") and ``uses_note`` replaces the fine print
+    # BELOW it in full — including rule 24's automatic paid-outside-closing
+    # sentence, which is not added on top, so the underwriter owns the whole
+    # paragraph. Blank leaves both as they were.
+    uses_lead: str = ""
+    uses_note: str = ""
+    # Rule 23. Interest ACCRUES to maturity instead of being paid monthly:
+    # Section X shows a $0 deferral row for every month and one payment at
+    # maturity carrying the principal plus the interest accrued over the term.
+    # Underwriter-set only, never by extraction.
+    interest_accrues: bool = False
+    # Rule 24. The upfront points are paid OUTSIDE closing, so they are not
+    # netted from the disbursement (Section VI) — the memo says so instead.
+    fee_outside_closing: bool = False
+    # Rule 24. DDD insurance premium funded at closing when the deal documents
+    # carry no settlement breakdown to read it from. A premium here appears in
+    # Section VI and turns on the memo's DDD language (rule 19), exactly as a
+    # documented premium line does.
+    insurance_premium: float = 0.0
+
     loan_type: str = "New Loan"
+    # Rule 29. The borrower has borrowed from South River before, so Section
+    # III's Relationship cell reads "<loan type> to an Existing Borrower"
+    # instead of "<loan type> Borrower". Underwriter-set, never extracted.
+    existing_borrower: bool = False
     is_college: bool = False          # college athlete (revenue share / NIL):
                                       # Section IV's FAQ and the "Professional"
                                       # phrasing swap to college language.

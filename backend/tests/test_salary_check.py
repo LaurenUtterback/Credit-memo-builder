@@ -194,9 +194,9 @@ def test_prompt_template_formats_cleanly():
     # brace would make .format() raise at extraction time, not at import time.
     text = extraction.SALARY_CHECK_PROMPT.format(
         who="A", today="2026-08-06", doc_salary="1", doc_remaining="2",
-        url="u", text="t")
+        doc_team="Pittsburgh Steelers", doc_league="NFL", url="u", text="t")
     assert ('{"spotrac_salary":0,"spotrac_remaining":0,"season":null,'
-            '"note":null}') in text
+            '"team":null,"league":null,"note":null}') in text
 
 
 def test_prompt_asks_for_the_remaining_contract_value():
@@ -217,3 +217,146 @@ def test_extraction_model_carries_the_check():
     assert ed.salary_check.verdict == "match"
     # and old payloads without the field still validate
     assert Extraction(salary=1.0).salary_check is None
+
+
+# --- the team / league cross-check (Lauren, 2026-11-25) ----------------------
+# The memo tab verifies the TEAM against Spotrac the way it already verified
+# the salary. Unlike the salary, the team is never promoted over the
+# documents: the contract's team stands in the extraction and the underwriter
+# takes Spotrac's with the button beside the field.
+
+def test_team_verdict_matrix():
+    assert extraction.build_team_check("Pittsburgh Steelers",
+                                       "Pittsburgh Steelers") == "match"
+    assert extraction.build_team_check("Pittsburgh Steelers",
+                                       "Miami Dolphins") == "mismatch"
+    assert extraction.build_team_check("", "Miami Dolphins") == "spotrac_only"
+    assert extraction.build_team_check("Miami Dolphins", "") == "docs_only"
+    assert extraction.build_team_check("", "") == "unavailable"
+    assert extraction.build_team_check(None, None) == "unavailable"
+
+
+@pytest.mark.parametrize("doc,spotrac", [
+    ("Steelers", "Pittsburgh Steelers"),        # contract names the club only
+    ("Pittsburgh Steelers", "Steelers"),        # and the other way round
+    ("LA Lakers", "Los Angeles Lakers"),        # city abbreviated on one side
+    ("St. Louis Blues", "St Louis Blues"),      # punctuation on one side
+    ("Inter Miami", "Inter Miami CF"),          # suffix on one side
+    ("pittsburgh steelers", "PITTSBURGH STEELERS"),
+])
+def test_the_same_club_worded_differently_is_a_match(doc, spotrac):
+    # Two sources word a club differently often enough that a strict string
+    # compare would cry wolf on nearly every deal.
+    assert extraction.build_team_check(doc, spotrac) == "match"
+
+
+@pytest.mark.parametrize("doc,spotrac", [
+    ("New York Giants", "New York Jets"),       # one city, two clubs
+    ("Los Angeles Rams", "Los Angeles Chargers"),
+    ("Pittsburgh Steelers", "Pittsburgh Penguins"),
+])
+def test_two_clubs_sharing_a_city_still_disagree(doc, spotrac):
+    # The real catch: a borrower traded since the contract was signed.
+    assert extraction.build_team_check(doc, spotrac) == "mismatch"
+
+
+def test_league_uses_the_same_verdicts():
+    assert extraction.build_team_check("NFL", "NFL") == "match"
+    assert extraction.build_team_check("NFL", "NBA") == "mismatch"
+
+
+def test_both_teams_ride_on_the_payload():
+    check = extraction.build_salary_check(
+        1_650_000, 1_650_000, None, "",
+        doc_team="Pittsburgh Steelers", spotrac_team="Miami Dolphins",
+        doc_league="NFL", spotrac_league="NFL")
+    assert check["doc_team"] == "Pittsburgh Steelers"
+    assert check["spotrac_team"] == "Miami Dolphins"
+    assert check["team_verdict"] == "mismatch"
+    assert check["league_verdict"] == "match"
+    # the salary is judged on its own and is unaffected by the team
+    assert check["verdict"] == "match"
+
+
+def test_a_check_with_no_team_reports_it_unavailable():
+    # Every existing caller omits the team: the payload must still validate
+    # and must not claim a verdict it does not have.
+    check = extraction.build_salary_check(1_650_000, 1_650_000, None, "")
+    assert check["team_verdict"] == "unavailable"
+    assert check["league_verdict"] == "unavailable"
+    assert check["doc_team"] == "" and check["spotrac_team"] == ""
+    assert SalaryCheck(**check).team_verdict == "unavailable"
+
+
+def test_the_team_is_read_from_spotrac_and_compared():
+    client = _FakeClient(
+        '{"spotrac_salary": 1650000, "spotrac_remaining": 3300000, '
+        '"season": "2026", "team": "Miami Dolphins", "league": "NFL", '
+        '"note": "Base salary per Spotrac."}')
+    out = extraction._check_salary_against_spotrac(
+        client,
+        data={"borrower_name": "Test Player", "salary": 1_650_000,
+              "contract_remaining": 3_300_000,
+              "team": "Pittsburgh Steelers", "league": "NFL"},
+        research={"spotrac_text": "Contract details ...",
+                  "spotrac_url": "https://www.spotrac.com/nfl/player/x"},
+    )
+    assert out["spotrac_team"] == "Miami Dolphins"
+    assert out["doc_team"] == "Pittsburgh Steelers"
+    assert out["team_verdict"] == "mismatch"
+    assert out["league_verdict"] == "match"
+    # the documents' team is in the prompt so the model knows who to look for
+    sent = client.last_kwargs["messages"][0]["content"]
+    assert "Pittsburgh Steelers" in sent
+
+
+def test_a_page_about_someone_else_returns_no_team():
+    # The prompt tells the model to null BOTH when the page is a different
+    # person; that must read as "Spotrac gave nothing", not as a mismatch.
+    client = _FakeClient(
+        '{"spotrac_salary": 0, "spotrac_remaining": 0, "season": null, '
+        '"team": null, "league": null, "note": "Page is a different player."}')
+    out = extraction._check_salary_against_spotrac(
+        client,
+        data={"borrower_name": "Test Player", "salary": 1_650_000,
+              "team": "Pittsburgh Steelers", "league": "NFL"},
+        research={"spotrac_text": "...", "spotrac_url": "https://x"},
+    )
+    assert out["verdict"] == "docs_only"
+    assert out["team_verdict"] == "docs_only"
+    assert out["spotrac_team"] == ""
+
+
+def test_an_unreachable_page_keeps_the_documents_team():
+    out = extraction._check_salary_against_spotrac(
+        client=None,  # would explode if used
+        data={"salary": 1_650_000, "team": "Pittsburgh Steelers",
+              "league": "NFL"},
+        research={"spotrac_text": None, "spotrac_url": None},
+    )
+    assert out["doc_team"] == "Pittsburgh Steelers"
+    assert out["team_verdict"] == "docs_only"
+    assert "team" in out["note"]
+
+
+def test_spotrac_precedence_never_overwrites_the_team():
+    # Spotrac is primary for the SALARY only (2026-08-25). The team is a
+    # cross-check: the documents' team stays in the extraction.
+    data = {
+        "salary": 1_650_000, "team": "Pittsburgh Steelers", "league": "NFL",
+        "salary_check": extraction.build_salary_check(
+            1_650_000, 2_000_000, None, "",
+            doc_team="Pittsburgh Steelers", spotrac_team="Miami Dolphins",
+            doc_league="NFL", spotrac_league="NFL"),
+    }
+    extraction.apply_spotrac_precedence(data)
+    assert data["salary"] == 2_000_000          # salary did flip
+    assert data["team"] == "Pittsburgh Steelers"  # team did not
+    assert data["salary_check"]["team_verdict"] == "mismatch"
+
+
+def test_prompt_asks_for_the_current_team():
+    p = extraction.SALARY_CHECK_PROMPT
+    assert "CURRENT team" in p
+    assert "never a former team" in p
+    assert '"team":null' in p

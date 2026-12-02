@@ -132,7 +132,11 @@ def _rollforward_footnote(rf: dict) -> str:
     sentence is assembled from whichever actually applied.
     """
     rolled = [r for r in rf["rows"] if r["paydown"] > 0 and not r["zeroed"]]
-    zeroed = [r for r in rf["rows"] if r["zeroed"]]
+    # An additive row shown as repaid moves no total (rule 27), so it is not
+    # part of the footnote's "reduced by N obligations" count.
+    zeroed = [r for r in rf["rows"] if r["zeroed"] and not r.get("additive")]
+    added = [r for r in rf["rows"]
+             if r.get("additive") and r["adjusted"] and not r["removed"]]
     bits = []
     if rolled:
         bits.append(
@@ -146,9 +150,21 @@ def _rollforward_footnote(rf: dict) -> str:
     # The "as agreed" qualifier belongs to the roll-forward, so it trails the
     # whole clause rather than sitting mid-sentence when a zero-out joins it.
     qualifier = ', assuming payments were made as agreed' if rolled else ''
+    # Rule 27 — an addition moves Total Liabilities upward, so it is disclosed
+    # on the statement itself, never applied silently.
+    added_note = ''
+    if added:
+        total = sum(r["adjusted"] for r in added)
+        names = ", ".join(dict.fromkeys(r["lender"] for r in added))
+        added_note = (
+            f' {_money(total)} of debt the statement does not carry in its '
+            f'page-1 summary ({names}) is added into the totals below.')
+    if not bits:
+        return ('Liability balances are carried as reported.' + added_note).strip()
     return (f'Liability balances are {" and ".join(bits)} '
             f'(&minus;{_money(rf["total_paydown"])} in total){qualifier}. '
-            f'Revolving and non-monthly obligations are carried as reported.')
+            f'Revolving and non-monthly obligations are carried as reported.'
+            f'{added_note}')
 
 
 def _debt_row_html(r: dict) -> str:
@@ -164,15 +180,27 @@ def _debt_row_html(r: dict) -> str:
     if sch := calc.category_schedule(r["category"]):
         bits.append(f"Schedule {sch}")
     if r["zeroed"]:
-        bits.append(f'{_money(r["reported"])} reported, shown as repaid in full')
+        # With a stated basis (rule 25) the figure is named for what it is —
+        # a payoff quote is not a "reported" balance.
+        basis = (r["carried_note"] if r["carried_note"]
+                 else "reported")
+        bits.append(f'{_money(r["reported"])} {basis}, shown as repaid in full')
     elif r["rolled"]:
         n = r["months_applied"]
         bits.append(f'{_money(r["reported"])} reported, rolled forward '
                     f'{n} month{"" if n == 1 else "s"}')
+    elif r["treatment"] == "current":
+        # Rule 25 — the stated basis for the amount currently due. Never
+        # prefixed "as reported": this figure is not the statement's.
+        bits.append(r["reason"])
     elif r["treatment"] == "hold":
         bits.append("held at the reported balance")
     elif r["reason"]:
         bits.append(f'as reported &mdash; {r["reason"]}')
+    if r.get("additive") and r["adjusted"] and not r["removed"]:
+        # Rule 27 — this row ADDS to the summary line above it rather than
+        # breaking it down, which changes how the block foots. Say so.
+        bits.append("added to the summary line above")
     return (f'<tr class="dsc"><td class="dsc-lbl">{r["lender"]}'
             f'<span class="dsc-note">{" &middot; ".join(bits)}</span></td>'
             f'<td class="num-col">{_money(r["adjusted"])}</td></tr>')
@@ -274,9 +302,11 @@ def _pfs_html(ed: Extraction | None, facility_due: float, salary: float,
                 f'from the {_money(mark["reported"])} reported on the Personal '
                 f'Financial Statement to the {_money(mark["restated"])} remaining '
                 f'contract value confirmed at underwriting.</em></td></tr>')
-        if rf.get("applied"):
+        if rf.get("applied") or rf.get("added_by_category"):
             # Rule 15 — say on the statement itself that these are not the
             # figures the PFS reports, so no reader mistakes them for verbatim.
+            # Rule 27 — an addition alone also earns the footnote: it moves
+            # Total Liabilities even when nothing rolled forward.
             out.append(f'<tr class="note"><td colspan="2"><em>{_rollforward_footnote(rf)}'
                        f'</em></td></tr>')
     else:
@@ -316,13 +346,16 @@ def _credit_text(ed: Extraction | None, as_of: date | None) -> str:
 def _uses_of_funds_html(uof: dict) -> str:
     """Render Section VI's disbursement waterfall from calc.calc_uses_of_funds.
 
-    Gross Loan Amount, each deduction shown as a parenthesized reduction, the
+    Loan Amount, each deduction shown as a parenthesized reduction, the
     "To be disbursed to Borrower" subtotal, then (when the documents provide
-    them) the additional costs carved out of that figure and the final "Net to
-    be Disbursed to Borrower". Mirrors South River's standard disbursement table.
+    them) the additional costs carved out of that figure — also parenthesized,
+    since they reduce the disbursement too — and the final "Net to be disbursed
+    to Borrower". Mirrors South River's standard disbursement table (labels per
+    Lauren, 2026-11-17; the Loan Documents' Memo of Settlement keeps its own
+    "Gross Loan Amount" wording).
     """
     out = [
-        f'<tr class="total"><td>Gross Loan Amount</td>'
+        f'<tr class="total"><td>Loan Amount</td>'
         f'<td class="num-col">{_money(uof["gross"])}</td></tr>'
     ]
     for d in uof["deductions"]:
@@ -335,9 +368,9 @@ def _uses_of_funds_html(uof: dict) -> str:
     if uof["additional_costs"]:
         for a in uof["additional_costs"]:
             out.append(f'<tr><td>{a["label"]}</td>'
-                       f'<td class="num-col">{_money(a["amount"])}</td></tr>')
+                       f'<td class="num-col">({_money(a["amount"])})</td></tr>')
         out.append(
-            f'<tr class="grand"><td>Net to be Disbursed to Borrower (Est)</td>'
+            f'<tr class="grand"><td>Net to be disbursed to Borrower (Est)</td>'
             f'<td class="num-col">{_money(uof["net_to_borrower"])}</td></tr>'
         )
     return "".join(out)
@@ -472,13 +505,17 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
                           or (ed.contract_remaining if ed else 0) or 0)
     guar_basis = contract_remaining or salary
     ltc = calc.calc_ltc(loan, guar_basis)
-    uof = calc.calc_uses_of_funds(ed.uses_of_funds if ed else None, loan, fee)
-    # Rule 16: the memo claims a DDD policy ONLY when the documents' own
-    # disbursement carries the premium line. When it doesn't, every DDD
-    # mention drops out — coversheet row/collateral, mitigants, both Tertiary
+    uof = calc.calc_uses_of_funds(
+        ed.uses_of_funds if ed else None, loan, fee,
+        fee_outside_closing=terms.fee_outside_closing,
+        insurance_premium=terms.insurance_premium)
+    # Rule 16: the memo claims a DDD policy ONLY when the disbursement carries
+    # the premium line — the documents' own breakdown, or a premium confirmed
+    # on the deal-terms form (rule 24). When it doesn't, every DDD mention
+    # drops out — coversheet row/collateral, mitigants, both Tertiary
     # repayment-source cards, the Section II bullet, Section III's repayment
     # cell, and the injury FAQ's assigned-policy bullet.
-    has_ddd = calc.has_ddd_insurance(ed.uses_of_funds if ed else None)
+    has_ddd = calc.has_ddd_insurance(uof)
 
     credit_text = _credit_text(ed, date.today())
 
@@ -504,7 +541,8 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
             "total_payment": sum(r["total"] for r in rep_rows),
         }
     elif terms.fund and terms.mat and loan and rate:
-        rep_sched = calc.calc_repayment_schedule(loan, rate, terms.fund, terms.mat)
+        rep_sched = calc.calc_repayment_schedule(
+            loan, rate, terms.fund, terms.mat, accrue=terms.interest_accrues)
         rep_rows = rep_sched["rows"]
         rep_totals = rep_sched
     else:
@@ -522,6 +560,8 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
         ltc=ltc, cf=cf, mat_fmt=_fmt_long(terms.mat),
         has_maturity=bool(terms.mat), has_ddd=has_ddd,
         is_balloon=repay["is_balloon"],
+        mat_date=terms.mat, contract_end=terms.contract_end,
+        contract_end_note=terms.contract_end_note,
     )
 
     context = {
@@ -539,9 +579,17 @@ def render_html(terms: DealTerms, ed: Extraction | None, filenames: list[str] | 
         "rate": _fmt_pct(rate),
         "fee": _fmt_pct(fee),
         "fee_amt": _money(loan * fee / 100) if loan and fee else "[Fee]",
+        # Rule 24: the points are paid outside closing, so Section III says so
+        # and Section VI explains why they are not netted from the proceeds.
+        "fee_poc": bool(terms.fee_outside_closing),
+        # Rule 28: Section VI's own words when the underwriter supplies them.
+        "uses_lead": terms.uses_lead,
+        "uses_note": terms.uses_note,
         "mat_fmt": _fmt_long(terms.mat),
         "md_fmt": _fmt_short(date.today()),
         "loan_type": terms.loan_type,
+        # Rule 29: Section III's Relationship cell.
+        "existing_borrower": bool(terms.existing_borrower),
         "months": calc.loan_term_months(ed, amort),
         # Section II keeps its language VERBATIM on a balloon deal, the "a
         # 11-month" included (Lauren, 2026-06-19, reaffirmed 2026-11-11) — a

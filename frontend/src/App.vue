@@ -50,6 +50,12 @@ const terms = reactive({
   // "Professional" phrasing to college language. Underwriter-set only — the
   // extraction never touches it.
   is_college: false,
+  // Rule 23 — interest accrues to maturity instead of being paid monthly.
+  // Rule 24 — points paid outside closing, and a DDD premium confirmed here
+  // when the documents carry no settlement breakdown. All underwriter-set.
+  interest_accrues: false,
+  fee_outside_closing: false,
+  insurance_premium: null,
 })
 
 const memoReady = ref(false)
@@ -218,6 +224,65 @@ const showUseSpotracRemaining = computed(() =>
 const showUseDocRemaining = computed(() =>
   remainingVerify.value?.verdict === 'match' && remainingVerify.value?.docsDiffer)
 
+// --- Spotrac team / league cross-check (2026-11-25) ------------------------
+// VERIFICATION ONLY: unlike the salary, Spotrac never supersedes the
+// documents' team — the extraction keeps the contract's value and the
+// underwriter takes Spotrac's with the button beside the field. The wording
+// rules mirror extraction._same_team so the two tabs never disagree: one
+// name's words inside the other's ("Steelers" / "Pittsburgh Steelers"), or a
+// shared last word ("LA Lakers" / "Los Angeles Lakers"), is the same club.
+const teamTokens = (s) => String(s || '').toLowerCase()
+  .replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean)
+
+const sameTeam = (a, b) => {
+  const x = teamTokens(a), y = teamTokens(b)
+  if (!x.length || !y.length) return false
+  if (x.join(' ') === y.join(' ')) return true
+  const sx = new Set(x), sy = new Set(y)
+  if (x.every((t) => sy.has(t)) || y.every((t) => sx.has(t))) return true
+  return x[x.length - 1] === y[y.length - 1]
+}
+
+// Recomputed against whatever is in the field right now, so the line stays
+// truthful while the underwriter edits it.
+function buildNameVerify(current, spotracValue, docValue) {
+  const spo = String(spotracValue || '').trim()
+  const doc = String(docValue || '').trim()
+  const cur = String(current || '').trim()
+  if (!spo && !doc) return null
+  let verdict
+  if (spo && cur) verdict = sameTeam(spo, cur) ? 'match' : 'mismatch'
+  else if (spo) verdict = 'spotrac_only'
+  else verdict = 'docs_only'
+  return { spotrac: spo, doc, cur, verdict }
+}
+
+function nameVerifyMsg(v, what) {
+  if (!v) return ''
+  switch (v.verdict) {
+    case 'match': return `✓ Matches Spotrac: ${v.spotrac}`
+    case 'mismatch': return `⚠ Spotrac lists ${v.spotrac} — this field reads ${v.cur}. Confirm which is current before generating.`
+    case 'spotrac_only': return `Spotrac lists ${v.spotrac} — the documents gave no ${what}.`
+    default: return `Spotrac gave no ${what} — the documents' value stands; verify it at spotrac.com.`
+  }
+}
+
+const teamVerify = computed(() => {
+  const c = extraction.value?.salary_check
+  return c ? buildNameVerify(terms.team, c.spotrac_team, c.doc_team) : null
+})
+const leagueVerify = computed(() => {
+  const c = extraction.value?.salary_check
+  return c ? buildNameVerify(terms.league, c.spotrac_league, c.doc_league) : null
+})
+const teamVerifyMsg = computed(() => nameVerifyMsg(teamVerify.value, 'team'))
+const leagueVerifyMsg = computed(() => nameVerifyMsg(leagueVerify.value, 'league'))
+
+const showUseSpotracTeam = computed(() =>
+  ['mismatch', 'spotrac_only'].includes(teamVerify.value?.verdict))
+const showUseSpotracLeague = computed(() =>
+  ['mismatch', 'spotrac_only'].includes(leagueVerify.value?.verdict))
+
 // --- handlers --------------------------------------------------------------
 function onFiles(e) {
   // Accumulate across selections so the user can add documents one or several
@@ -314,6 +379,7 @@ function buildTermsPayload() {
     fee: Number(terms.fee) || 0,
     salary: Number(terms.salary) || 0,
     contract_remaining: Number(terms.contract_remaining) || 0,
+    insurance_premium: Number(terms.insurance_premium) || 0,
     fund: terms.fund || null,
     mat: terms.mat || null,
   }
@@ -403,8 +469,25 @@ async function exportWord() {
       </p>
       <div class="grid">
         <label>Borrower name <input v-model="terms.name" /></label>
-        <label>Team <input v-model="terms.team" /></label>
-        <label>League <input v-model="terms.league" /></label>
+        <label>Team
+          <input v-model="terms.team" />
+          <span v-if="teamVerify" :class="['verify', VERDICT_CLASS[teamVerify.verdict]]">
+            {{ teamVerifyMsg }}
+            <button v-if="showUseSpotracTeam" type="button" class="use"
+                    @click="terms.team = teamVerify.spotrac">Use Spotrac team</button>
+            <a v-if="extraction?.salary_check?.spotrac_url"
+               :href="extraction.salary_check.spotrac_url"
+               target="_blank" rel="noopener">view&nbsp;↗</a>
+          </span>
+        </label>
+        <label>League
+          <input v-model="terms.league" />
+          <span v-if="leagueVerify" :class="['verify', VERDICT_CLASS[leagueVerify.verdict]]">
+            {{ leagueVerifyMsg }}
+            <button v-if="showUseSpotracLeague" type="button" class="use"
+                    @click="terms.league = leagueVerify.spotrac">Use Spotrac league</button>
+          </span>
+        </label>
         <label>Sport <input v-model="terms.sport" /></label>
         <label>Guaranteed salary
           <input v-model.number="terms.salary" type="number" />
@@ -446,7 +529,30 @@ async function exportWord() {
         <label>Maturity date <input v-model="terms.mat" type="date" /></label>
         <label>Tax ID (last 4) <input v-model="terms.ssn" placeholder="XXX-XX-1234" /></label>
         <label>Agent <input v-model="terms.agent" /></label>
+        <label>DDD insurance premium ($)
+          <input v-model.number="terms.insurance_premium" type="number" step="1" />
+        </label>
       </div>
+      <label class="chk">
+        <input type="checkbox" v-model="terms.interest_accrues" />
+        Interest accrues to maturity (no monthly payments)
+      </label>
+      <label class="chk">
+        <input type="checkbox" v-model="terms.fee_outside_closing" />
+        Upfront points paid outside closing
+      </label>
+      <p v-if="terms.interest_accrues || terms.fee_outside_closing || terms.insurance_premium" class="hint">
+        <span v-if="terms.interest_accrues">
+          Section X defers every monthly payment and repays principal plus the interest
+          accrued over the term (actual/365) in one payment at maturity.
+        </span>
+        <span v-if="terms.fee_outside_closing">
+          The upfront fee is not netted from the disbursement; Sections III and VI say so.
+        </span>
+        <span v-if="terms.insurance_premium">
+          The premium is carved out of the amount disbursed and the memo claims the DDD policy.
+        </span>
+      </p>
     </section>
 
     <!-- Debt roll-forward: available whenever documents have been read, even

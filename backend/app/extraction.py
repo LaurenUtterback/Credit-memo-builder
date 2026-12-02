@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 
 from .models import Extraction, UploadedDoc
@@ -282,18 +283,21 @@ SOURCES:
 {sources}"""
 
 
-SALARY_CHECK_PROMPT = """You are a credit analyst at South River Capital reading TWO figures for a credit memorandum from Spotrac: a professional athlete's compensation for the current/upcoming season, and the total remaining value of the contract.
+SALARY_CHECK_PROMPT = """You are a credit analyst at South River Capital verifying a credit memorandum's facts against Spotrac: a professional athlete's compensation for the current/upcoming season, the total remaining value of the contract, and the team the athlete currently plays for.
 
 Borrower: {who}
 Today's date: {today}
-From the deal documents: guaranteed season salary ${doc_salary}; total remaining contract value ${doc_remaining}.
+From the deal documents: guaranteed season salary ${doc_salary}; total remaining contract value ${doc_remaining}; team "{doc_team}"; league "{doc_league}".
 
 Below is the text of the athlete's Spotrac page. Using SPOTRAC ONLY (ignore the document figures above except to know which season is being underwritten), determine the athlete's compensation for the current/upcoming season as Spotrac's CAP HIT for that season. The cap hit is the base salary PLUS the prorated signing bonus and any roster, workout, or other bonus amounts Spotrac counts for that season — NEVER return the base salary alone when Spotrac lists a cap hit or those bonus components for the season. If the page shows no cap hit (a league or page without one), compose the closest equivalent: the season's base salary plus that season's bonus amounts as Spotrac lists them. Use only the season being underwritten — exclude other seasons, one-time or performance/incentive bonuses Spotrac does not count for the season, and endorsements.
 
-Return ONLY raw JSON, no markdown, no backticks: {{"spotrac_salary":0,"spotrac_remaining":0,"season":null,"note":null}}
+Also determine, from the same page: the athlete's CURRENT team as Spotrac lists it — the team the athlete is signed or rostered with NOW, never a former team from a transaction or contract history — and the league they play in (NFL, NBA, MLB, NHL, MLS, ...). Report what Spotrac says even when it contradicts the documents above: a borrower traded since the contract was signed is precisely what this check exists to surface, and the comparison is made outside this reply.
+
+Return ONLY raw JSON, no markdown, no backticks: {{"spotrac_salary":0,"spotrac_remaining":0,"season":null,"team":null,"league":null,"note":null}}
 - spotrac_salary: that season cap hit (or composed equivalent) as a number. Return 0 if the page cannot support a figure (no contract data, contract expired, or the page describes a DIFFERENT person than the borrower — check name, sport, team).
 - spotrac_remaining: the TOTAL REMAINING contract value — the current/upcoming season plus every future season, as Spotrac presents them (use Spotrac's own remaining/total figure when it covers exactly those seasons, otherwise sum the remaining seasons' amounts). Exclude seasons already completed. Return 0 if it cannot be determined.
 - season: the season/year the figures belong to (e.g. "2026"), else null.
+- team / league: exactly as Spotrac lists them, else null. Return null for BOTH if the page describes a different person than the borrower.
 - note: 1-2 short plain-text sentences an underwriter can read: the figures' composition as Spotrac shows it (base salary + prorated signing bonus + other bonuses; which seasons make up the remaining value), and how much Spotrac marks as GUARANTEED — or why no figure could be determined. Never use markdown.
 
 SPOTRAC ({url}):
@@ -343,11 +347,65 @@ def parse_json_reply(message, where: str) -> dict:
 _MATCH_TOLERANCE_PCT = 0.1
 
 
+# Punctuation a team name picks up in one source but not the other
+# ("St. Louis" / "St Louis", "D.C. United" / "DC United").
+_TEAM_PUNCT = re.compile(r"[^\w\s]")
+
+
+def _team_tokens(name: str) -> list[str]:
+    """Lowercase word tokens of a team or league name, punctuation dropped."""
+    return [t for t in _TEAM_PUNCT.sub(" ", (name or "").lower()).split() if t]
+
+
+def _same_team(doc_tokens: list[str], spotrac_tokens: list[str]) -> bool:
+    """Do two team (or league) names describe the same club?
+
+    The two sources word a club differently often enough that a strict string
+    compare would cry wolf on nearly every deal, so three ways to agree:
+
+    * identical once lowercased and de-punctuated;
+    * one name's words are all inside the other's — a contract that says
+      "Steelers" against Spotrac's "Pittsburgh Steelers", or a page that adds
+      a suffix the contract omits ("Inter Miami" / "Inter Miami CF");
+    * the LAST word matches — the nickname, which is what actually identifies
+      a club ("LA Lakers" / "Los Angeles Lakers").
+
+    Two clubs sharing a city still disagree: {new, york, giants} is not inside
+    {new, york, jets} and the nicknames differ, so that reads as a mismatch.
+    """
+    if doc_tokens == spotrac_tokens:
+        return True
+    doc_set, spotrac_set = set(doc_tokens), set(spotrac_tokens)
+    if doc_set <= spotrac_set or spotrac_set <= doc_set:
+        return True
+    return doc_tokens[-1] == spotrac_tokens[-1]
+
+
+def build_team_check(doc_value: str, spotrac_value: str) -> str:
+    """Verdict for the team (or league) cross-check, on the same five-way
+    scale as the salary's: "match" | "mismatch" | "spotrac_only" |
+    "docs_only" | "unavailable".
+
+    Decided HERE, never by the model, so the flag beside the field is
+    deterministic — the model only reports what Spotrac's page says.
+    """
+    doc_tokens, spotrac_tokens = _team_tokens(doc_value), _team_tokens(spotrac_value)
+    if doc_tokens and spotrac_tokens:
+        return "match" if _same_team(doc_tokens, spotrac_tokens) else "mismatch"
+    if spotrac_tokens:
+        return "spotrac_only"
+    if doc_tokens:
+        return "docs_only"
+    return "unavailable"
+
+
 def build_salary_check(doc_salary: float, spotrac_salary: float,
                        spotrac_url: str | None, note: str,
                        season: str | None = None, *,
                        doc_remaining: float = 0.0,
-                       spotrac_remaining: float = 0.0) -> dict:
+                       spotrac_remaining: float = 0.0,
+                       doc_team: str = "", spotrac_team: str = "",
+                       doc_league: str = "", spotrac_league: str = "") -> dict:
     """Assemble the SalaryCheck payload (models.SalaryCheck as a dict).
 
     The verdict is decided HERE, never by the model, so the UI's match/mismatch
@@ -356,6 +414,13 @@ def build_salary_check(doc_salary: float, spotrac_salary: float,
     Both sources' figures ride on the payload; which one FILLS the extraction
     fields is decided by apply_spotrac_precedence (the memo tab), not here —
     the Structure tab uses this same payload for verification only.
+
+    The TEAM and LEAGUE ride along the same way (Lauren, 2026-11-25), each
+    with its own verdict from build_team_check. They are a cross-check only:
+    no precedence rule promotes them, so the documents' team stands in the
+    extraction and the underwriter takes Spotrac's with the button beside the
+    field. A borrower traded since the contract was signed is exactly the case
+    this is here to surface.
     """
     doc_salary = max(float(doc_salary or 0), 0.0)
     spotrac_salary = max(float(spotrac_salary or 0), 0.0)
@@ -378,6 +443,12 @@ def build_salary_check(doc_salary: float, spotrac_salary: float,
         "spotrac_url": spotrac_url,
         "verdict": verdict,
         "note": note,
+        "doc_team": (doc_team or "").strip(),
+        "spotrac_team": (spotrac_team or "").strip(),
+        "doc_league": (doc_league or "").strip(),
+        "spotrac_league": (spotrac_league or "").strip(),
+        "team_verdict": build_team_check(doc_team, spotrac_team),
+        "league_verdict": build_team_check(doc_league, spotrac_league),
     }
 
 
@@ -422,13 +493,16 @@ def _check_salary_against_spotrac(client, data: dict, research: dict) -> dict:
     """
     doc_salary = float(data.get("salary") or 0)
     doc_remaining = float(data.get("contract_remaining") or 0)
+    doc_team = str(data.get("team") or "").strip()
+    doc_league = str(data.get("league") or "").strip()
     text, url = research.get("spotrac_text"), research.get("spotrac_url")
     if not text:
         return build_salary_check(
             doc_salary, 0.0, url,
             "Spotrac page could not be retrieved — the documents' figures were "
-            "used; verify the guaranteed salary manually at spotrac.com.",
-            doc_remaining=doc_remaining)
+            "used; verify the guaranteed salary and team manually at spotrac.com.",
+            doc_remaining=doc_remaining,
+            doc_team=doc_team, doc_league=doc_league)
 
     who = ", ".join(
         str(part) for part in (
@@ -449,6 +523,8 @@ def _check_salary_against_spotrac(client, data: dict, research: dict) -> dict:
                 today=date.today().isoformat(),
                 doc_salary=f"{doc_salary:,.0f}",
                 doc_remaining=f"{doc_remaining:,.0f}",
+                doc_team=doc_team or "(not stated)",
+                doc_league=doc_league or "(not stated)",
                 url=url,
                 text=text,
             ),
@@ -463,6 +539,10 @@ def _check_salary_against_spotrac(client, data: dict, research: dict) -> dict:
         str(parsed.get("season") or "").strip() or None,
         doc_remaining=doc_remaining,
         spotrac_remaining=float(parsed.get("spotrac_remaining") or 0),
+        doc_team=doc_team,
+        spotrac_team=str(parsed.get("team") or "").strip(),
+        doc_league=doc_league,
+        spotrac_league=str(parsed.get("league") or "").strip(),
     )
 
 

@@ -221,13 +221,15 @@ def test_render_html_contains_uses_of_funds_lines():
     )
     terms = DealTerms(name="Test Borrower", loan=4_435_000, salary=9_000_000)
     html = memo_service.render_html(terms, ed, [])
-    assert "Gross Loan Amount" in html
+    assert "Loan Amount" in html
     assert "Lender Origination Fee (Est)" in html
     assert "BMO Payments thru 6/15/27 (Est)" in html
     assert "($3,709,235)" in html                       # deduction shown in parens
     assert "To be disbursed to Borrower (Est)" in html
     assert "Interest Reserve (Est)" in html
-    assert "Net to be Disbursed to Borrower (Est)" in html
+    # an additional cost is parenthesized too — it reduces the disbursement
+    assert "($332,625)" in html
+    assert "Net to be disbursed to Borrower (Est)" in html
 
 
 # --- DDD insurance follows the disbursement (rule 16) ----------------------
@@ -1505,3 +1507,303 @@ def test_action_request_article_only_corrected_on_a_non_balloon_deal():
     ed = Extraction(repayment_schedule=_installment_schedule())
     amortizing = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), ed, [])
     assert "Lender to provide an <strong>11</strong>-month amortizing loan" in amortizing
+
+
+# --- Rules 23 & 24: accruing interest, premium + points outside closing ----
+
+def test_accruing_schedule_defers_every_payment_to_maturity():
+    # Rule 23. Nothing is due before maturity: every month is a $0 deferral row
+    # and the final row carries the principal plus the interest accrued over
+    # the whole term.
+    sched = calc.calc_repayment_schedule(2_750_000, 17.0, date(2026, 11, 20),
+                                         date(2027, 5, 1), accrue=True)
+    amort = calc.calc_amort(2_750_000, 17.0, date(2026, 11, 20), date(2027, 5, 1))
+
+    assert [r["total"] for r in sched["rows"][:-1]] == [0, 0, 0, 0, 0]
+    assert sched["rows"][-1]["principal"] == 2_750_000
+    # the accrued interest is the actual/365 figure the PFS facility total uses
+    assert sched["rows"][-1]["interest"] == amort["interest"] == 207_493
+    assert sched["total_payment"] == amort["balloon"] == 2_957_493
+    # the balloon row is dated the maturity date itself, not a month anniversary
+    assert sched["rows"][-1]["date"] == "1-May-27"
+
+
+def test_an_accruing_facility_still_balloons_at_maturity():
+    # Lauren, 2026-11-17: the facility balloons, so rule 22's balloon wording
+    # stands — only the claim that interest is PAID monthly goes.
+    sched = calc.calc_repayment_schedule(2_750_000, 17.0, date(2026, 11, 20),
+                                         date(2027, 5, 1), accrue=True)
+    r = calc.classify_repayment(sched["rows"])
+
+    assert r["is_balloon"] is True
+    assert r["accrues"] is True
+    assert r["balloon_yn"] == "Yes"
+    assert r["cell"] == "Balloon at maturity"
+    assert r["term_word"] == "balloon"
+    assert r["structure_verb"] == "balloon in"
+    assert r["action_clause"].startswith("-month full balloon loan")
+    assert r["amort_label"] == "Balloon — interest accrues to maturity"
+    # Section X states the accrual and never claims monthly interest.
+    assert "Interest accrues from funding" in r["lead"]
+    assert "paid monthly" not in r["lead"]
+    assert "actual/365" in r["fine_clause"]
+
+
+def test_monthly_pay_balloon_keeps_its_old_wording():
+    # The default (non-accruing) schedule is untouched by rule 23.
+    sched = calc.calc_repayment_schedule(2_750_000, 17.0, date(2026, 11, 20),
+                                         date(2027, 5, 1))
+    r = calc.classify_repayment(sched["rows"])
+    assert r["accrues"] is False
+    assert r["amort_label"] == "Balloon"
+    assert r["lead"] == ("Interest is paid monthly; the principal is repaid as "
+                         "a single balloon at maturity.")
+
+
+def test_points_paid_outside_closing_are_not_netted_from_the_disbursement():
+    # Rule 24. The fallback waterfall drops the origination fee entirely.
+    uof = calc.calc_uses_of_funds(None, 2_750_000, 5.0, fee_outside_closing=True)
+    assert uof["deductions"] == []
+    assert uof["to_borrower"] == 2_750_000
+
+    # Unchanged when the points ARE paid at closing.
+    paid_at_closing = calc.calc_uses_of_funds(None, 2_750_000, 5.0)
+    assert paid_at_closing["deductions"][0]["amount"] == 137_500
+    assert paid_at_closing["to_borrower"] == 2_612_500
+
+
+def test_confirmed_insurance_premium_lands_in_the_waterfall_and_turns_on_ddd():
+    # Rule 24. A premium confirmed on the deal-terms form is carved out of the
+    # to-Borrower figure and claims the policy the same way a documented
+    # premium line does (rule 19).
+    uof = calc.calc_uses_of_funds(None, 2_750_000, 5.0,
+                                  fee_outside_closing=True,
+                                  insurance_premium=71_300)
+    assert uof["additional_costs"] == [
+        {"label": "DDD Insurance (Est)", "amount": 71_300}]
+    assert uof["net_to_borrower"] == 2_678_700
+    assert calc.has_ddd_insurance(uof) is True
+
+
+def test_a_documented_premium_is_never_duplicated_by_the_form():
+    uof = calc.calc_uses_of_funds(_uof("DDD insurance"), 1_400_000, 4.0,
+                                  insurance_premium=71_300)
+    assert [a["label"] for a in uof["additional_costs"]] == ["DDD insurance"]
+
+
+def test_memo_renders_the_accruing_schedule_and_the_outside_closing_points():
+    terms = DealTerms(**{**_INSTALLMENT_TERMS, "interest_accrues": True,
+                         "fee_outside_closing": True,
+                         "insurance_premium": 71_300})
+    html = memo_service.render_html(terms, None, [])
+
+    assert "Amortization Schedule</td><td>Balloon — interest accrues to maturity" in html
+    assert "Balloon at Maturity</td><td>Yes</td>" in html
+    assert "Interest accrues from funding at the note rate." in html
+    assert "paid outside closing" in html
+    assert "is paid outside of closing and is therefore not netted" in html
+    assert "DDD Insurance (Est)" in html
+    # rule 19's DDD language follows the premium
+    assert "DDD policy" in html
+    # Section II stays verbatim on a balloon deal (rule 22's exemption), even
+    # though the interest accrues.
+    assert ("Lender to provide a <strong>11</strong>-month full balloon loan; "
+            "all principal and interest due at maturity") in html
+
+
+# --- Rules 25 & 26: current amount due, and a real maturity test ----------
+
+def _src_note_terms():
+    return dict(_INSTALLMENT_TERMS)
+
+
+def test_a_debt_carried_at_the_amount_currently_due_is_never_called_reported():
+    # Rule 25. The underwriter states the payoff figure; the memo prints the
+    # stated basis and never describes it as the statement's balance.
+    ed = Extraction(
+        total_assets=1_000_000,
+        assets=[LineItem(label="Cash on Hand", amount=1_000_000)],
+        liabilities=[LineItem(label="Notes Payable: Contract Based",
+                              amount=2_025_000)],
+        pfs_date="2025-10-16",
+        debt_schedule=[DebtScheduleRow(
+            lender="South River Capital", category="notes_payable_contract",
+            balance=2_536_003, payment=0, treatment="current",
+            carried_note="matured October 1, 2026 and unpaid — carried at the "
+                         "November 16, 2026 payoff quote")],
+    )
+    rf = calc.calc_debt_rollforward(ed, date(2026, 11, 17))
+    row = rf["rows"][0]
+
+    assert row["adjusted"] == 2_536_003      # carried exactly as stated
+    assert row["paydown"] == 0               # nothing rolled forward
+    assert row["rolled"] is False
+    assert "payoff quote" in row["reason"]
+
+    html = memo_service.render_html(DealTerms(**_src_note_terms()), ed, [])
+    assert "November 16, 2026 payoff quote" in html
+    # the basis line must not be prefixed "as reported"
+    assert "as reported &mdash; matured October 1" not in html
+    assert "carried at the balance reported on the statement" not in html
+
+
+def test_maturity_row_flags_a_facility_outliving_the_contract():
+    # Rule 26. The row used to pass whenever a maturity date existed.
+    cf = {"net_cf": 1.0}
+    after = calc.calc_policy_compliance(
+        ltc=10.0, cf=cf, mat_fmt="May 1, 2027", has_maturity=True,
+        mat_date=date(2027, 5, 1), contract_end=date(2027, 3, 31),
+        contract_end_note="the last day of the 2026 League Year (March 2027)")
+    row = next(r for r in after["rows"]
+               if r["label"] == "Maturity within guaranteed term")
+    assert row["status"] == "exc"
+    assert "contract ends the last day of the 2026 League Year" in row["actual"]
+    assert any(e["label"] == "Maturity within guaranteed term"
+               for e in after["exceptions"])
+
+    # Inside the contract term it still passes ...
+    inside = calc.calc_policy_compliance(
+        ltc=10.0, cf=cf, mat_fmt="January 1, 2027", has_maturity=True,
+        mat_date=date(2027, 1, 1), contract_end=date(2027, 3, 31))
+    assert next(r for r in inside["rows"]
+                if r["label"] == "Maturity within guaranteed term")["status"] == "pass"
+
+    # ... and with no contract end known, the row is unchanged from before.
+    unknown = calc.calc_policy_compliance(
+        ltc=10.0, cf=cf, mat_fmt="May 1, 2027", has_maturity=True,
+        mat_date=date(2027, 5, 1))
+    row = next(r for r in unknown["rows"]
+               if r["label"] == "Maturity within guaranteed term")
+    assert row["status"] == "pass"
+    assert row["actual"] == "Balloon at maturity May 1, 2027"
+
+
+# --- Rule 27: debt the statement's summary leaves out ---------------------
+
+def _additive_extraction(**over):
+    ed = Extraction(
+        total_assets=1_000_000,
+        assets=[LineItem(label="Cash on Hand", amount=1_000_000)],
+        liabilities=[LineItem(label="Notes Payable: Contract Based",
+                              amount=1_544_835)],
+        pfs_date="2025-10-16",
+        debt_schedule=[
+            DebtScheduleRow(lender="Aliya Sports Finance Fund, LP",
+                            category="notes_payable_contract",
+                            balance=1_544_835, payment=0),
+            DebtScheduleRow(lender="South River Capital",
+                            category="notes_payable_contract",
+                            balance=2_536_003, payment=0,
+                            treatment="current", additive=True,
+                            carried_note="matured and unpaid"),
+            DebtScheduleRow(lender="South River Capital",
+                            category="notes_payable_contract",
+                            balance=2_051_667, payment=0,
+                            treatment="current", additive=True,
+                            carried_note="principal plus accrued interest"),
+        ],
+    )
+    for k, v in over.items():
+        setattr(ed, k, v)
+    return ed
+
+
+def test_additive_debt_raises_the_summary_liability_and_net_worth():
+    ed = _additive_extraction()
+    bs = calc.calc_balance_sheet(ed, 0, date(2026, 11, 17))
+
+    # the one summary line now carries the Aliya note AND both SRC notes
+    assert len(bs["liab_items"]) == 1
+    assert bs["liab_items"][0].amount == 1_544_835 + 2_536_003 + 2_051_667
+    assert bs["stated_liab"] == 6_132_505
+    assert bs["net_worth"] == 1_000_000 - 6_132_505
+
+
+def test_a_debt_inside_the_summary_is_still_only_a_breakdown():
+    # Default behaviour is unchanged: a scheduled debt the statement already
+    # includes does not raise the total.
+    ed = _additive_extraction()
+    for row in ed.debt_schedule:
+        row.additive = False
+    bs = calc.calc_balance_sheet(ed, 0, date(2026, 11, 17))
+    assert bs["stated_liab"] == 1_544_835
+
+
+def test_an_addition_with_no_matching_liability_line_becomes_its_own():
+    ed = _additive_extraction(liabilities=[LineItem(label="Mortgage Debt",
+                                                    amount=500_000)])
+    bs = calc.calc_balance_sheet(ed, 0, date(2026, 11, 17))
+    labels = {i.label: i.amount for i in bs["liab_items"]}
+    assert labels["Mortgage Debt"] == 500_000
+    # nothing is lost between the cracks
+    assert labels["Notes Payable: Contract Based"] == 2_536_003 + 2_051_667
+
+
+def test_the_memo_discloses_an_addition_on_the_statement():
+    ed = _additive_extraction()
+    html = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), ed, [])
+    assert "added to the summary line above" in html
+    assert ("of debt the statement does not carry in its page-1 summary "
+            "(South River Capital) is added into the totals below") in html
+
+
+# --- Rule 28: Section VI in the underwriter's own words -------------------
+
+def test_section_vi_lead_and_note_can_be_supplied():
+    terms = DealTerms(**{**_INSTALLMENT_TERMS,
+                         "fee_outside_closing": True,
+                         "uses_lead": "Proceeds retire the Lender's matured note in full.",
+                         "uses_note": "The payoff assumes a November 20, 2026 closing."})
+    html = memo_service.render_html(terms, None, [])
+
+    assert "Proceeds retire the Lender's matured note in full." in html
+    assert "The funds are being used for off-season training" not in html
+    assert "The payoff assumes a November 20, 2026 closing." in html
+    # the supplied note OWNS the paragraph: rule 24's automatic sentence and
+    # the standard estimates line are not appended underneath it.
+    assert "is paid outside of closing and is therefore not netted" not in html
+    assert "Disbursement amounts are estimates sourced from" not in html
+
+
+def test_section_vi_keeps_its_standard_wording_when_nothing_is_supplied():
+    html = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), None, [])
+    assert "The funds are being used for off-season training and business expenses." in html
+    assert "Disbursement amounts are estimates sourced from the deal documents" in html
+
+
+# --- Rules 27/29: an off-summary debt repaid, and the relationship cell ---
+
+def test_an_additive_debt_shown_repaid_reduces_no_total():
+    # The payoff of a debt the statement's summary never held must not shrink
+    # the OTHER debts sitting in that summary line.
+    ed = _additive_extraction()
+    ed.debt_schedule[1].treatment = "zero"
+    bs = calc.calc_balance_sheet(ed, 0, date(2026, 11, 17))
+
+    # Aliya ($1,544,835, inside the summary) + the surviving SRC note only.
+    assert bs["liab_items"][0].amount == 1_544_835 + 2_051_667
+    rf = bs["rollforward"]
+    repaid = rf["rows"][1]
+    assert repaid["zeroed"] is True
+    assert repaid["adjusted"] == 0
+    assert repaid["paydown"] == 0          # nothing left any total
+    assert rf["total_paydown"] == 0
+    assert "no total is reduced by it" in rf["note"]
+
+
+def test_a_summary_debt_shown_repaid_still_reduces_its_line():
+    # Unchanged behaviour for an ordinary zero-out (rule 17).
+    ed = _additive_extraction()
+    ed.debt_schedule[0].treatment = "zero"      # the Aliya note, non-additive
+    bs = calc.calc_balance_sheet(ed, 0, date(2026, 11, 17))
+    assert bs["liab_items"][0].amount == 2_536_003 + 2_051_667
+    assert bs["rollforward"]["total_paydown"] == 1_544_835
+
+
+def test_relationship_names_an_existing_borrower():
+    plain = memo_service.render_html(DealTerms(**_INSTALLMENT_TERMS), None, [])
+    assert "Relationship</td><td>New Loan Borrower</td>" in plain
+
+    repeat = memo_service.render_html(
+        DealTerms(**{**_INSTALLMENT_TERMS, "existing_borrower": True}), None, [])
+    assert "Relationship</td><td>New Loan to an Existing Borrower</td>" in repeat

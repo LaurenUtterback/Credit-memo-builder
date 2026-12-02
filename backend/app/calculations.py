@@ -217,7 +217,8 @@ def calc_amort(principal: float, rate: float, fund_date: date, mat_date: date) -
 # --- Repayment schedule (display) -----------------------------------------
 
 def calc_repayment_schedule(principal: float, rate: float,
-                            fund_date: date, mat_date: date) -> dict:
+                            fund_date: date, mat_date: date,
+                            accrue: bool = False) -> dict:
     """Fallback repayment schedule for Section X when the documents don't carry one.
 
     Mirrors how South River's facilities actually repay: interest is paid every
@@ -226,6 +227,15 @@ def calc_repayment_schedule(principal: float, rate: float,
     it does NOT change ``calc_amort`` (the actual/365 interest used for the
     facility total on the PFS).
 
+    ``accrue`` builds the ACCRUING variant instead (rule 23): nothing is due
+    before maturity, so every month up to it is a $0 deferral row and the final
+    row — dated the maturity date itself, not the month anniversary — carries
+    the principal together with the interest accrued over the whole term. That
+    interest is the actual/365 figure ``calc_amort`` computes, so Section X
+    foots to the "Proposed Facility (includes interest)" liability the PFS
+    reports instead of the 1/12-convention total the monthly-pay schedule
+    builds.
+
     Returns one row per monthly payment ({num, date, interest, principal, total,
     is_balloon}) plus column totals. Totals are the sum of the displayed rows so
     the table always foots.
@@ -233,6 +243,8 @@ def calc_repayment_schedule(principal: float, rate: float,
     months = (mat_date.year - fund_date.year) * 12 + (mat_date.month - fund_date.month)
     months = max(months, 1)
     monthly_interest = round((principal or 0) * (rate / 100) / 12)
+    accrued_interest = round((principal or 0) * (rate / 100 / 365)
+                             * (mat_date - fund_date).days)
 
     rows = []
     for i in range(1, months + 1):
@@ -240,14 +252,20 @@ def calc_repayment_schedule(principal: float, rate: float,
         m = (fund_date.month - 1 + i) % 12 + 1
         d = date(y, m, min(fund_date.day, 28))
         is_balloon = i == months
+        if accrue and is_balloon:
+            d = mat_date
         prin = principal if is_balloon else 0
+        if accrue:
+            interest = accrued_interest if is_balloon else 0
+        else:
+            interest = monthly_interest
         rows.append({
             "num": i,
             # integer day + %b/%y, never the glibc-only "%-d" (ValueError on Windows)
             "date": f"{d.day}-{d.strftime('%b')}-{d.strftime('%y')}",
-            "interest": monthly_interest,
+            "interest": interest,
             "principal": prin,
-            "total": monthly_interest + prin,
+            "total": interest + prin,
             "is_balloon": is_balloon,
         })
 
@@ -333,6 +351,36 @@ def classify_repayment(rows) -> dict:
     first = _parse_sched_date(paid[0].get("date")) if paid else None
     last = _parse_sched_date(paid[-1].get("date")) if paid else None
 
+    # Rule 23: an ACCRUING facility — nothing due until maturity, when one
+    # payment retires the principal together with the interest accrued over
+    # the whole term. It BALLOONS at maturity (Lauren, 2026-11-17), so rule
+    # 22's balloon wording stands everywhere it already did, Section II
+    # verbatim included; only the statements that would otherwise claim
+    # monthly interest payments change.
+    if (len(paid) == 1
+            and any((r.get("total") or 0) <= 0 for r in (rows or []))
+            and (paid[0].get("interest") or 0) > 0
+            and (paid[0].get("principal") or 0) > 0):
+        return {
+            "is_balloon": True,
+            "accrues": True,
+            "installments": 1,
+            "term_word": "balloon",
+            "cell": "Balloon at maturity",
+            "amort_label": "Balloon — interest accrues to maturity",
+            "balloon_yn": "Yes",
+            "structure_verb": "balloon in",
+            "action_clause": ("-month full balloon loan; all principal and "
+                              "interest due at maturity"),
+            "lead": ("Interest accrues from funding at the note rate. No "
+                     "payment is due before maturity, when the principal and "
+                     "all accrued interest are repaid in a single balloon "
+                     "payment."),
+            "fine_clause": ("interest accrues daily (actual/365) and is due "
+                            "with the principal balloon at maturity via "
+                            "payroll sweep"),
+        }
+
     if len(paid) < 2:
         is_balloon = True
     else:
@@ -344,6 +392,7 @@ def classify_repayment(rows) -> dict:
     if is_balloon:
         return {
             "is_balloon": True,
+            "accrues": False,
             "installments": len(paid),
             "term_word": "balloon",
             "cell": "Balloon at maturity",
@@ -363,6 +412,7 @@ def classify_repayment(rows) -> dict:
     begins = f" beginning {_long_date(first)}" if first else ""
     return {
         "is_balloon": False,
+        "accrues": False,
         "installments": n,
         "term_word": "term",
         "cell": "Monthly installments",
@@ -592,6 +642,8 @@ def calc_debt_rollforward(ed: Optional[Extraction], as_of: Optional[date]) -> di
             # the memo's Section IX debt table.
             "description": r.description or "",
             "treatment": r.treatment or "roll",
+            "carried_note": r.carried_note or "",
+            "additive": bool(r.additive),
             "months_applied": 0,
             "paydown": 0.0,
             "adjusted": r.balance or 0.0,
@@ -614,9 +666,20 @@ def calc_debt_rollforward(ed: Optional[Extraction], as_of: Optional[date]) -> di
                                         + row["reported"])
         elif row["treatment"] == "zero":
             # Repaid in full: the whole balance leaves the summary liability.
-            row.update(paydown=row["reported"], adjusted=0.0,
-                       rolled=True, zeroed=True)
-            _take(r.category or "", row["reported"])
+            # UNLESS the debt was never in it (rule 27's additive rows — a
+            # note the statement's page-1 summary does not include). Taking
+            # the payoff out of a summary that never held it would wrongly
+            # shrink the OTHER debts sitting in that line; an additive debt
+            # shown as repaid simply adds nothing and subtracts nothing.
+            row.update(adjusted=0.0, rolled=True, zeroed=True)
+            if not row["additive"]:
+                row["paydown"] = row["reported"]
+                _take(r.category or "", row["reported"])
+        elif row["treatment"] == "current":
+            # Rule 25: the balance IS the amount currently due. Nothing rolls,
+            # and the memo never calls this figure "as reported".
+            row["reason"] = (row["carried_note"]
+                             or "carried at the amount currently due")
         elif row["treatment"] == "hold":
             row["reason"] = "held at the reported balance"
         elif row["payment"] <= 0:
@@ -648,8 +711,28 @@ def calc_debt_rollforward(ed: Optional[Extraction], as_of: Optional[date]) -> di
 
         rows.append(row)
 
+    # Rule 27: debts the page-1 summary does not already include. Their
+    # carried balance is ADDED to the summary liability they roll into, so
+    # Total Liabilities and Net Worth reflect debt the statement left out
+    # (a note taken after the statement date, say). A removed row is never
+    # added — "remove" takes the debt off the memo entirely.
+    added_by_category: dict[str, float] = {}
+    for r in rows:
+        if r["additive"] and r["adjusted"] and not r["removed"]:
+            cat = r["category"] or ""
+            added_by_category[cat] = (added_by_category.get(cat, 0.0)
+                                      + r["adjusted"])
+
     moved = [r for r in rows if r["paydown"] > 0]
-    if not moved:
+    # Rule 25 rows carry a stated current amount, so they are not "held at the
+    # balance reported on the statement" — they get their own sentence. Rule
+    # 27's off-summary rows shown as repaid get another. Both are computed
+    # here, BEFORE the nothing-moved exit, because either one alone is still
+    # something the memo has to say.
+    current = [r for r in rows if r["treatment"] == "current"
+               and r["reported"] and not r["removed"]]
+    repaid_off = [r for r in rows if r["zeroed"] and r["additive"]]
+    if not moved and not current and not repaid_off:
         if not pfs_date and any(r["reason"] == "the statement is undated" for r in rows):
             warnings.append("The PFS carries no readable statement date, so balances "
                             "are shown exactly as reported. Enter the statement date "
@@ -658,13 +741,16 @@ def calc_debt_rollforward(ed: Optional[Extraction], as_of: Optional[date]) -> di
             "applied": False, "pfs_date": pfs_date, "as_of": as_of, "months": months,
             "rows": rows, "paydown_by_category": {}, "total_paydown": 0.0,
             "removed_by_category": removed_by_category,
+            "added_by_category": added_by_category,
             "note": "", "warnings": warnings,
         }
 
     rolled = [r for r in moved if not r["zeroed"]]
     zeroed = [r for r in moved if r["zeroed"]]
     held = [r for r in rows if r["paydown"] <= 0 and r["reported"]
-            and not r["removed"] and r["reason"] != "no balance reported"]
+            and not r["zeroed"]
+            and not r["removed"] and r["reason"] != "no balance reported"
+            and r["treatment"] != "current"]
 
     sentences = []
     if pfs_date:
@@ -697,9 +783,37 @@ def calc_debt_rollforward(ed: Optional[Extraction], as_of: Optional[date]) -> di
             (" is" if len(held) == 1 else " are") +
             " carried at the balance reported on the statement (" +
             "; ".join(f"{r['lender']}: {r['reason']}" for r in held) + ")."))
+    # Rule 27 — a debt the summary never held, shown as repaid: it moves no
+    # total, so it is said plainly rather than folded into the paydown figure.
+    repaid_off = [r for r in rows if r["zeroed"] and r["additive"]]
+    if repaid_off:
+        one = len(repaid_off) == 1
+        names = ", ".join(f"the {r['lender']} obligation of "
+                          f"{_money0(r['reported'])}" for r in repaid_off)
+        sentences.append(_sentence(
+            f"{names} {'is' if one else 'are'} shown as repaid in full and "
+            f"carried at $0; {'it was' if one else 'they were'} not inside "
+            f"the statement's summary totals, so no total is reduced by "
+            f"{'it' if one else 'them'}."))
+    if current:
+        # Named by lender AND description: a borrower can carry two notes from
+        # the same lender (a recent deal carried two South River facilities),
+        # and "the South River Capital obligation" twice in one sentence tells
+        # the reader nothing.
+        def _name(r: dict) -> str:
+            desc = (r["description"] or "").strip()
+            return (f"the {r['lender']} {desc}" if desc
+                    and desc.lower() != r["lender"].lower()
+                    else f"the {r['lender']} obligation")
+        sentences.append(_sentence(
+            "; ".join(f"{_name(r)} is carried at {_money0(r['reported'])}, "
+                      f"{r['reason']}" for r in current) + "."))
 
     return {
-        "applied": True,
+        # "applied" means a balance actually MOVED a total — the footnote and
+        # the balance sheet key off it. Rows that only speak for themselves
+        # (rule 25's current, rule 27's repaid-off-summary) do not set it.
+        "applied": bool(moved),
         "pfs_date": pfs_date,
         "as_of": as_of,
         "months": months,
@@ -707,6 +821,7 @@ def calc_debt_rollforward(ed: Optional[Extraction], as_of: Optional[date]) -> di
         "paydown_by_category": paydown_by_category,
         "total_paydown": sum(r["paydown"] for r in moved),
         "removed_by_category": removed_by_category,
+        "added_by_category": added_by_category,
         "note": " ".join(sentences),
         "warnings": warnings,
     }
@@ -721,15 +836,31 @@ def _apply_rollforward(liab_items: list[LineItem], rf: dict) -> list[LineItem]:
     # visible paydown does — they are only excluded from the memo's DISCLOSURE.
     for _cat, _amt in (rf.get("removed_by_category") or {}).items():
         remaining[_cat] = remaining.get(_cat, 0.0) + _amt
+    # Rule 27 — debt the statement's summary leaves out is ADDED to the line
+    # it rolls into. Applied to the FIRST line of its category, the same place
+    # a paydown is taken from, so the breakdown sits with the money.
+    additions = dict(rf.get("added_by_category") or {})
     out: list[LineItem] = []
     for item in liab_items:
         cat = _summary_category(item.label)
-        cut = min(remaining.get(cat, 0.0), item.amount or 0.0)
+        amount = item.amount or 0.0
+        add = additions.get(cat, 0.0)
+        if add > 0:
+            additions[cat] = 0.0
+            amount += add
+        cut = min(remaining.get(cat, 0.0), amount)
         if cut > 0:
             remaining[cat] -= cut
-            out.append(LineItem(label=item.label, amount=item.amount - cut))
+            out.append(LineItem(label=item.label, amount=amount - cut))
         else:
-            out.append(LineItem(label=item.label, amount=item.amount))
+            out.append(LineItem(label=item.label, amount=amount))
+    # An addition whose category matches no line on the statement is NOT
+    # dropped: it becomes its own liability line, so Total Liabilities still
+    # carries the debt rather than losing it between the cracks.
+    for cat, left in additions.items():
+        if left > 0.5:
+            out.append(LineItem(label=category_label(cat) or "Other debt",
+                                amount=left))
     # What could NOT be applied, per category — either the row has no "Rolls
     # into" category, or the statement carries no summary line to take it out
     # of. Recorded on rf so the memo's debt table can say so on the row itself
@@ -807,7 +938,8 @@ def calc_balance_sheet(ed: Optional[Extraction], facility_due: float,
     rf = calc_debt_rollforward(ed, as_of)
     # A removal must land even when nothing rolled (a current statement) —
     # it is not a roll-forward, just a balance taken off the memo.
-    if rf["applied"] or rf.get("removed_by_category"):
+    if (rf["applied"] or rf.get("removed_by_category")
+            or rf.get("added_by_category")):
         liab_items = _apply_rollforward(liab_items, rf)
 
     # Fall back to the stated total only when there are no line items at all —
@@ -829,7 +961,9 @@ def calc_balance_sheet(ed: Optional[Extraction], facility_due: float,
 
 # --- Uses of Funds (disbursement waterfall) -------------------------------
 
-def calc_uses_of_funds(uof, loan: float, fee_pct: float) -> dict:
+def calc_uses_of_funds(uof, loan: float, fee_pct: float,
+                       fee_outside_closing: bool = False,
+                       insurance_premium: float = 0.0) -> dict:
     """Build the Section VI disbursement waterfall.
 
     Prefers the disbursement breakdown captured from the uploaded documents so
@@ -844,6 +978,18 @@ def calc_uses_of_funds(uof, loan: float, fee_pct: float) -> dict:
     Falls back to a gross-loan / origination-fee table built from the deal terms
     when the documents carry no breakdown, so Section VI is never empty.
 
+    ``fee_outside_closing`` (rule 24) drops the origination fee from the
+    FALLBACK table: the points are paid outside closing, so they are not netted
+    from the disbursement at all. A breakdown captured from the documents is
+    left exactly as the documents present it either way.
+
+    ``insurance_premium`` (rule 24) is a DDD premium confirmed on the deal-terms
+    form rather than read off a settlement sheet. It is added as an additional
+    cost — the side of the to-Borrower subtotal South River's settlement
+    statements put it on — unless the breakdown already carries a premium line,
+    and it turns on the memo's DDD language the same way a documented one does
+    (rule 19).
+
     ``uof`` is a UsesOfFunds (or None). All input amounts are positive
     magnitudes; zero-amount lines are dropped.
     """
@@ -855,9 +1001,15 @@ def calc_uses_of_funds(uof, loan: float, fee_pct: float) -> dict:
                       for a in uof.additional_costs if _amount(a)]
     else:
         gross = loan or 0
-        fee_amt = round(gross * (fee_pct or 0) / 100)
+        fee_amt = 0 if fee_outside_closing else round(gross * (fee_pct or 0) / 100)
         deductions = [{"label": f"Origination Fee ({fee_pct:g}%)", "amount": fee_amt}] if fee_amt else []
         additional = []
+
+    premium = round(insurance_premium or 0)
+    if premium and not any(_DDD_RE.search(_label(i))
+                           for i in deductions + additional):
+        additional = additional + [
+            {"label": "DDD Insurance (Est)", "amount": premium}]
 
     to_borrower = gross - sum(d["amount"] for d in deductions)
     net_to_borrower = to_borrower - sum(a["amount"] for a in additional)
@@ -882,12 +1034,19 @@ def has_ddd_insurance(uof) -> bool:
     The premium shows up as a line in the disbursement breakdown (either side
     of the to-Borrower subtotal). When no line matches — or the documents carry
     no breakdown at all — the deal has no policy and the memo/coversheet must
-    not claim one. ``uof`` is a UsesOfFunds (or None).
+    not claim one.
+
+    ``uof`` is a UsesOfFunds, None, or the dict ``calc_uses_of_funds`` returns.
+    The memo asks it about the COMPUTED waterfall, so a premium confirmed on
+    the deal-terms form (rule 24) carries the same weight as a documented one.
     """
     if not uof:
         return False
-    return any(_DDD_RE.search(_label(item))
-               for item in list(uof.deductions or []) + list(uof.additional_costs or []))
+    if isinstance(uof, dict):
+        items = list(uof.get("deductions") or []) + list(uof.get("additional_costs") or [])
+    else:
+        items = list(uof.deductions or []) + list(uof.additional_costs or [])
+    return any(_DDD_RE.search(_label(item)) for item in items)
 
 
 # --- Cash flow (Guarantor Analysis) ---------------------------------------
@@ -996,7 +1155,10 @@ STANDARD_MITIGANTS_NO_DDD = (
 def calc_policy_compliance(*, ltc: float, cf: dict,
                            mat_fmt: str, has_maturity: bool,
                            has_ddd: bool = True,
-                           is_balloon: bool = True) -> dict:
+                           is_balloon: bool = True,
+                           mat_date: Optional[date] = None,
+                           contract_end: Optional[date] = None,
+                           contract_end_note: str = "") -> dict:
     """Build the Deal Summary & Policy Compliance coversheet checklist.
 
     Each row is {label, req, actual, status} with status "pass" | "exc" | "na".
@@ -1044,8 +1206,20 @@ def calc_policy_compliance(*, ltc: float, cf: dict,
         structure = f"Balloon at maturity {mat_fmt}"
     else:
         structure = f"Matures {mat_fmt}"
+    # Rule 26: the row TESTS its own criterion when the contract's end is
+    # known. Before this it passed on the strength of a maturity date
+    # existing, so a facility maturing after the contract ran out — with no
+    # guaranteed salary left to sweep — still printed PASS.
+    if not has_maturity:
+        maturity_status = "na"
+    elif contract_end and mat_date and mat_date > contract_end:
+        maturity_status = "exc"
+        structure = (f"{structure} — contract ends "
+                     f"{contract_end_note or _long_date(contract_end)}")
+    else:
+        maturity_status = "pass"
     add("Maturity within guaranteed term", "Required", structure,
-        "pass" if has_maturity else "na")
+        maturity_status)
 
     # 3-7. Structural requirements satisfied through the loan documents —
     # closing conditions of every SRC athlete loan, per Section II.
