@@ -207,6 +207,77 @@ def _wire_len(block: dict) -> int:
     return len((block.get("source") or {}).get("data") or "")
 
 
+def pdf_pages(blocks: list[dict]) -> list[int]:
+    """PDF pages each block puts in the request — 0 for a text or image block.
+
+    The API caps a request at 600 PDF PAGES quite separately from its ~32 MB
+    size cap, and the two do not move together: a born-digital bundle can be
+    700 pages and only a few MB, sailing through the size check and coming
+    back as a bare 400 (Lauren, 2026-12-02, twice in one afternoon).
+    """
+    out: list[int] = []
+    for block in blocks:
+        if block.get("type") != "document":
+            out.append(0)
+            continue
+        try:
+            from pypdf import PdfReader
+            raw = base64.b64decode((block.get("source") or {}).get("data") or "")
+            out.append(len(PdfReader(io.BytesIO(raw)).pages))
+        except Exception:  # noqa: BLE001 — an unreadable PDF is left alone
+            out.append(0)
+    return out
+
+
+def reduce_pages_to_fit(docs: list[UploadedDoc], blocks: list[dict],
+                        budget_pages: int) -> list[str]:
+    """Swap the LONGEST PDFs for their text layer until the request fits the
+    API's per-request page cap. Returns one note per change.
+
+    A text block carries no PDF pages at all, so a single swap can free
+    hundreds — which is what makes a big upload possible rather than merely
+    diagnosable. The longest document goes first and the loop stops the
+    moment it fits, so the SHORT documents whose layout the extraction leans
+    on (the PFS and the contract — see the prompt's ROW ALIGNMENT block) are
+    reached last, if ever. A 400-page brokerage bundle is almost never the
+    document whose columns matter.
+
+    Scans have no text layer, return "" and are never swapped; the caller
+    then refuses and names them, because only splitting the upload fixes
+    those. Never raises: an unreadable PDF is left exactly as uploaded.
+    """
+    notes: list[str] = []
+    while sum(pdf_pages(blocks)) > budget_pages:
+        counts = pdf_pages(blocks)
+        swapped = False
+        for i in sorted(range(len(blocks)), key=lambda j: counts[j],
+                        reverse=True):
+            if counts[i] <= 0:
+                break
+            try:
+                text = _pdf_text(
+                    base64.b64decode(blocks[i]["source"]["data"]))
+            except Exception:  # noqa: BLE001
+                continue
+            if not text:
+                continue
+            name = docs[i].filename or "(unnamed file)"
+            blocks[i].clear()
+            blocks[i].update({
+                "type": "text",
+                "text": (f"=== {name} (text extracted from the PDF — the "
+                         f"upload exceeded the API's {budget_pages}-page "
+                         f"limit, so the page images were not sent) ===\n"
+                         f"{text}"),
+            })
+            notes.append(f"{name}: {counts[i]} pages sent as its text layer")
+            swapped = True
+            break
+        if not swapped:          # only scans left — the caller refuses
+            break
+    return notes
+
+
 def shrink_blocks_to_fit(docs: list[UploadedDoc], blocks: list[dict],
                          budget_bytes: int) -> list[str]:
     """Shrink the largest blocks IN PLACE until the request fits the budget.

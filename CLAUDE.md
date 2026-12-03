@@ -617,6 +617,27 @@ All three uploaders share `build_client()` / `log_request_manifest()` /
   silent; what still cannot fit gets the same named-files refusal, now saying
   "even after automatic compression". All four uploaders share this via
   `check_request_size`. Locked by `tests/test_upload_shrink.py`.
+- **The 600-PDF-PAGE cap is a SECOND, independent limit** (Lauren,
+  2026-12-02 — two extractions failed outright with a bare "A maximum of 600
+  PDF pages may be provided", naming no file). It does NOT move with the size
+  cap: a born-digital closing bundle can be 700 pages and only a few MB, so
+  the byte check passes and the call still 400s. `check_request_size` now
+  runs `_check_page_count` FIRST, because the remedy shrinks the request on
+  both axes at once: a TEXT block carries no PDF pages at all, so
+  `doc_blocks.reduce_pages_to_fit` swaps the LONGEST documents for their text
+  layer until the count fits — one swap can free hundreds of pages, which is
+  what makes a big upload go through rather than merely be diagnosable.
+  Longest-first is deliberate: a 400-page brokerage bundle is almost never
+  the document whose LAYOUT the extraction leans on, while the PFS and the
+  contract are short and are reached last, if ever (their columns matter —
+  see the prompt's ROW ALIGNMENT block). Scans have no text layer, are never
+  swapped, and are NAMED with their page counts in the refusal, since only
+  splitting the upload fixes those. Beyond this sits one more ceiling the app
+  cannot shrink away — the model's CONTEXT WINDOW — so `describe_api_error`
+  now turns both that overflow and a page-cap 400 into an instruction to
+  extract in two passes rather than a bare status code. Locked by the
+  `test_pdf_pages_*` / `test_the_longest_pdf_*` / `test_a_scanned_bundle_*` /
+  `test_check_request_size_*the_pages*` tests.
 
 ## The extraction prompt
 

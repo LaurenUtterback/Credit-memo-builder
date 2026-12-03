@@ -163,6 +163,14 @@ def log_request_manifest(where: str, docs, content: list[dict]) -> None:
 _REQUEST_BUDGET_MB = 30
 _API_REQUEST_LIMIT_MB = 32
 
+# A SECOND, independent cap: the API takes at most 600 PDF pages per request
+# ("A maximum of 600 PDF pages may be provided"), counted across every
+# document block. It does not move with the size limit — a born-digital
+# closing bundle can be 700 pages and well under 30 MB, so the size check
+# passes and the call still 400s. Hit twice in one afternoon on a real deal
+# (Lauren, 2026-12-02), each time as a bare API error with no file named.
+_API_PDF_PAGE_LIMIT = 600
+
 
 def _wire_bytes(block: dict) -> int:
     """What this block puts in the request body — base64 length, not raw."""
@@ -171,15 +179,63 @@ def _wire_bytes(block: dict) -> int:
     return len((block.get("source") or {}).get("data") or "")
 
 
+def _check_page_count(where: str, docs, content: list[dict], log) -> None:
+    """Keep the request inside the API's 600-PDF-page cap, by sending the
+    longest documents as text rather than by refusing the upload.
+
+    Raises RuntimeError naming the longest documents only when what remains
+    is scans, which have no text layer to send instead.
+    """
+    from .doc_blocks import pdf_pages, reduce_pages_to_fit
+
+    counts = pdf_pages(content)
+    before = sum(counts)
+    if before <= _API_PDF_PAGE_LIMIT:
+        return
+
+    notes = reduce_pages_to_fit(docs, content, _API_PDF_PAGE_LIMIT)
+    if notes:
+        log.info("%s: upload carried %d PDF pages, over the API's %d — sent "
+                 "the longest documents as text: %s",
+                 where, before, _API_PDF_PAGE_LIMIT, "; ".join(notes))
+    counts = pdf_pages(content)
+    if sum(counts) <= _API_PDF_PAGE_LIMIT:
+        return
+
+    longest = "; ".join(
+        f"{d.filename or '(unnamed)'} ({n} pages)"
+        for d, n in sorted(zip(docs, counts), key=lambda dn: dn[1],
+                           reverse=True)[:3] if n)
+    raise RuntimeError(
+        f"The upload carries {sum(counts)} PDF pages and the API takes "
+        f"{_API_PDF_PAGE_LIMIT} per request — about "
+        f"{sum(counts) - _API_PDF_PAGE_LIMIT} pages have to come out. The "
+        f"longest documents are SCANS, so there is no text layer to send in "
+        f"their place: {longest}. Extract in two passes — the PFS, contract "
+        f"and credit report first (those carry almost everything the memo "
+        f"needs), then the rest — or drop the long scanned bundles, which "
+        f"usually add nothing the PFS and contract don't already state. "
+        f"Anything left out can be typed into Step 2 by hand."
+    )
+
+
 def check_request_size(where: str, docs, content: list[dict]) -> None:
     """Make an over-budget request fit BEFORE the API round trip — shrink the
     largest blocks (image recompression, then text-layer swaps; see
     doc_blocks.shrink_blocks_to_fit), and refuse only what still cannot fit.
 
-    Sized the way the 413 limit applies — base64 on the wire — and the error
-    names the largest documents with how much must go, so the user acts on
-    files, not on a bare "too large".
+    Covers BOTH per-request caps, which are independent of each other: the
+    600-PDF-page limit first (a text block carries no pages, so swapping the
+    longest document can free hundreds at once), then the ~32 MB size limit.
+    Pages come first because that swap shrinks the request on both axes.
+
+    Sized the way the 413 limit applies — base64 on the wire — and each error
+    names the offending documents with their page count or encoded size, so
+    the user acts on files rather than on a bare "too large".
     """
+    log = logging.getLogger(__name__)
+    _check_page_count(where, docs, content, log)
+
     total_mb = sum(_wire_bytes(b) for b in content) / 1_000_000
     if total_mb <= _REQUEST_BUDGET_MB:
         return
@@ -188,7 +244,6 @@ def check_request_size(where: str, docs, content: list[dict]) -> None:
     # place; every change is logged so a degraded document is never silent.
     from .doc_blocks import shrink_blocks_to_fit
 
-    log = logging.getLogger(__name__)
     notes = shrink_blocks_to_fit(docs, content, _REQUEST_BUDGET_MB * 1_000_000)
     if notes:
         log.info("%s: upload was ~%.1f MB encoded — shrunk to fit: %s",
@@ -234,6 +289,25 @@ def describe_api_error(exc, where: str) -> str:
                 f"API caps a request at ~{_API_REQUEST_LIMIT_MB} MB once encoded. "
                 f"Remove the largest documents (the backend log's manifest lists "
                 f"each file's size) and try again. Request ID {request_id}.")
+    # The two limits a big upload hits once the size cap is satisfied. Both
+    # arrive as a bare 400 naming no file, which is all the user used to see
+    # (Lauren, 2026-12-02). check_request_size now keeps the page count inside
+    # the cap by sending long documents as text, so reaching either of these
+    # means the upload is genuinely beyond one request.
+    lowered = str(exc).lower()
+    if "pdf pages" in lowered:
+        return (f"The upload exceeds the API's {_API_PDF_PAGE_LIMIT}-page limit "
+                f"for one request during {where}, and could not be reduced "
+                f"automatically. Extract in two passes — the PFS, contract and "
+                f"credit report first, then the rest. The backend log's manifest "
+                f"lists each file. Request ID {request_id}.")
+    if "prompt is too long" in lowered or "context" in lowered:
+        return (f"The documents are too long to read in one request during "
+                f"{where} — together they overflow the model's context window, "
+                f"which is a separate limit from the file size and the page "
+                f"count. Extract in two passes (the PFS, contract and credit "
+                f"report carry almost everything the memo needs), or drop the "
+                f"long scanned bundles. Request ID {request_id}.")
     return f"Claude API error during {where}: {exc} (request ID {request_id})"
 
 # --- The borrower's name ----------------------------------------------------
