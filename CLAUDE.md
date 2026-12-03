@@ -150,10 +150,10 @@ never silently.
     whose category matches no liability line on the statement is listed at the
     foot of the block under an explicit "not carried in the summary totals
     above" caveat (`_orphan_debt_rows`) rather than being silently dropped.
-    KNOWN GAP: a hand-added debt the PFS summary genuinely omits is still shown
-    as detail only, so it does NOT raise Total Liabilities — the detail lines
-    then will not sum to the summary line. Adding an "additive" treatment is
-    the open question. Each debt has a `treatment`: "roll"
+    (The former KNOWN GAP — a hand-added debt the PFS summary genuinely omits
+    showing as detail only, so it did NOT raise Total Liabilities and the
+    detail lines did not sum to the summary line — is CLOSED by rule 27's
+    `additive` flag, Lauren 2026-11-17.) Each debt has a `treatment`: "roll"
     (default), "hold" (carry as reported), "zero" (repaid in full — the whole
     balance leaves its summary liability, and unlike a roll-forward this does
     NOT require a stale PFS) or "remove" (Lauren, 2026-09-02 — the ✕ in Step
@@ -315,6 +315,211 @@ never silently.
       deal that does NOT balloon reaches the new sentence ("an 11-month
       amortizing loan; ... due by maturity"), which takes the correct
       article. Do not "fix" the article on the balloon path.
+
+
+23. INTEREST THAT ACCRUES TO MATURITY (Lauren, 2026-11-17 — the Porter Jr.
+    $2.75M facility). `DealTerms.interest_accrues` — "Interest accrues to
+    maturity (no monthly payments)" in the memo tab's Step 2, default off,
+    never set by extraction — rebuilds Section X's computed schedule: every
+    month up to maturity is a $0 DEFERRAL row and the final row, dated the
+    MATURITY DATE itself rather than the month anniversary, carries the
+    principal plus the interest accrued over the whole term.
+    * That interest is `calc_amort`'s ACTUAL/365 figure, not the 1/12
+      convention the monthly-pay schedule uses, so Section X's total foots to
+      the "Proposed Facility (includes interest)" liability Section IX
+      reports (on the Porter deal: $2,750,000 + $207,493 = $2,957,493, where
+      the monthly-pay table showed $233,748 of interest that no other section
+      carried). Rule 4 is unchanged — the PFS was always on actual/365.
+    * AN ACCRUING FACILITY STILL BALLOONS (Lauren, 2026-11-17 — settled
+      after two passes that same day: the memo was reworded as a "term loan
+      repaid in a single payment" and she reverted it, "it will be a balloon
+      loan"). `is_balloon` stays True, so rule 22's balloon wording stands
+      everywhere it already did — the coversheet Term and Repayment cells,
+      the coversheet structure row, Section I's "structured to balloon in",
+      Section II's action request (VERBATIM, per rule 22's exemption) and
+      Section III's "Balloon at Maturity: Yes". This matches SRC's own
+      promissory note, whose `PAYMENT_SENTENCES["balloon"]` on the Loan
+      Documents tab describes exactly this structure ("No monthly payments
+      are required; the full principal and interest are due as a balloon
+      payment at maturity"). `classify_repayment` recognizes the accrual
+      from the schedule itself (one paid row, $0 rows before it, interest
+      AND principal on it) and returns `accrues: True`, rewriting only the
+      three statements that would otherwise be false: Section X's lead-in
+      ("Interest accrues from funding at the note rate. No payment is due
+      before maturity ..." instead of "Interest is paid monthly"), Section
+      X's fine print (actual/365 accrual), and Section III's Amortization
+      Schedule cell ("Balloon — interest accrues to maturity").
+    * A schedule captured from the deal documents is classified the same way,
+      so a documented deferral-then-single-payment schedule gets the accrual
+      wording without anyone setting the flag.
+    Locked by the `test_accruing_*` / `test_monthly_pay_balloon_*` tests.
+
+24. POINTS PAID OUTSIDE CLOSING, AND A CONFIRMED INSURANCE PREMIUM (Lauren,
+    2026-11-17, same deal). Two deal-terms fields for what the documents don't
+    carry, both feeding Section VI's fallback waterfall only — a breakdown
+    captured from the documents is still reproduced exactly as they present it
+    (rule 14).
+    * `DealTerms.fee_outside_closing` — the upfront points are paid outside
+      closing, so the origination fee is NOT netted from the disbursement at
+      all. The fee line leaves the waterfall, Section III's Upfront Fee cell
+      reads "5% ($137,500) — paid outside closing", and Section VI's fine
+      print opens by saying the fee is paid outside of closing and therefore
+      not netted. The fee is never silently dropped: a reader must still see
+      the points.
+    * `DealTerms.insurance_premium` — a DDD premium confirmed at underwriting
+      when no settlement breakdown exists to read it from. It is added as an
+      ADDITIONAL COST ("DDD Insurance Premium (Est)"), the side of the
+      to-Borrower subtotal South River's settlement statements put it on, and
+      it turns on rule 19's DDD language exactly as a documented premium line
+      does — `has_ddd_insurance` now answers about the COMPUTED waterfall
+      (`calc_uses_of_funds`'s dict) rather than the raw extraction, so there
+      is one source of truth for "does this deal carry a policy". A premium
+      already in the documents is never duplicated by the form value.
+    Locked by the `test_points_paid_outside_closing_*` /
+    `test_confirmed_insurance_premium_*` / `test_a_documented_premium_*` tests.
+
+
+25. A DEBT CARRIED AT THE AMOUNT CURRENTLY DUE (Lauren, 2026-11-17 — the
+    Porter memo showed South River's own two notes at their original
+    principal). `DebtScheduleRow.treatment = "current"` plus
+    `carried_note`: the underwriter states the amount owed TODAY in
+    `balance` — a payoff quote, or principal plus interest accrued to the
+    memo date — and the memo prints that figure with the stated basis
+    beneath the lender (and, when the row is additive under rule 27, the memo
+    adds "· added to the summary line above"). Nothing is rolled forward, and
+    the figure is NEVER described as "as reported" or "held at the reported
+    balance", because it is not the statement's number. The credit paragraph gives these rows
+    their own sentence, naming each by lender AND description (a borrower
+    can carry two notes from one lender — Porter carries two South River
+    facilities), separate from the "carried at the balance reported on the
+    statement" sentence. Use it for a matured/defaulted note, a note opened
+    after the PFS date, or any obligation whose real balance the underwriter
+    has documented. A "current" row is still, by itself, a BREAKDOWN of the
+    summary liability above it; set `additive` (rule 27) when the summary
+    does not already include the debt. Locked by
+    `test_a_debt_carried_at_the_amount_currently_due_*`.
+
+26. THE MATURITY ROW TESTS ITS OWN CRITERION (Lauren, 2026-11-17). The
+    coversheet's "Maturity within guaranteed term" row used to pass whenever
+    a maturity date existed — it reported the structure and checked nothing,
+    so a facility maturing after the contract ran out, with no guaranteed
+    salary left to sweep, still printed PASS (caught on Porter: a May 1,
+    2027 balloon against a contract ending with the 2026 League Year).
+    `DealTerms.contract_end` (+ `contract_end_note`) now drives a real test
+    in `calc_policy_compliance`: maturity after the contract end is an
+    EXCEPTION, and the Actual cell appends "— contract ends <note or date>",
+    which flows into the Exceptions & Mitigants block like any other.
+    * Blank `contract_end` leaves the row exactly as it was, so existing
+      memos are unchanged.
+    * Where the contract states its end in WORDS rather than a date (NFL
+      paragraph 1: "will ... end on the last day of the 2026 League Year"),
+      enter the LATEST day consistent with that wording and put the wording
+      in `contract_end_note`. The test then cannot fire on a guessed day,
+      and the memo prints the contract's words instead of an invented date.
+    Locked by `test_maturity_row_flags_a_facility_outliving_the_contract`.
+
+
+27. DEBT THE STATEMENT'S SUMMARY LEAVES OUT IS ADDED IN (Lauren,
+    2026-11-17 — closing rule 17's open "additive" question, decided on the
+    Porter memo, where South River's own two notes to the borrower were
+    displayed but counted nowhere). `DebtScheduleRow.additive = True` says
+    this debt is NOT inside the page-1 summary liability it rolls into — a
+    note taken after the statement date, or one the statement simply omits —
+    so its carried balance is ADDED to that summary line. Total Liabilities
+    and Net Worth then reflect it. Consequences, all deliberate:
+    * The addition lands on the FIRST line of its category, where a paydown
+      is taken from, so the breakdown sits with the money. An addition whose
+      category matches no line on the statement becomes its OWN liability
+      line rather than disappearing.
+    * It is DISCLOSED, never silent: the PFS footnote gains "$X of debt the
+      statement does not carry in its page-1 summary (<lenders>) is added
+      into the totals below", and each added row's detail line ends "· added
+      to the summary line above". The footnote now prints on an addition
+      alone, even when nothing rolled forward.
+    * Default False — every other scheduled debt is still a breakdown of the
+      summary line, which is what a PFS's own Schedules D/F/G describe, so
+      existing memos are unchanged. A "remove" row is never added.
+    * An additive debt shown as REPAID ("zero") subtracts nothing: the
+      summary never held it, so taking the payoff out of that line would
+      wrongly shrink the other debts inside it. The row prints at $0 with
+      its basis and "shown as repaid in full", the footnote's "reduced by N
+      obligations" count leaves it out, and the credit paragraph says so in
+      as many words ("it was not inside the statement's summary totals, so
+      no total is reduced by it"). This is how a facility that REFINANCES an
+      off-summary note presents: the payoff shows in Section VI, the note
+      shows repaid, and no total is touched twice.
+    On the Porter deal this moved Total Liabilities $7,017,296 →
+    $11,604,966 and Net Worth ($1,286,739) → ($5,874,409); once the
+    refinanced April note was shown repaid, $9,068,963 and ($3,338,406).
+    Locked by the `test_additive_*` / `test_an_addition_*` /
+    `test_an_additive_debt_shown_repaid_*` / `test_a_summary_debt_shown_repaid_*`
+    / `test_the_memo_discloses_*` tests.
+
+29. REPEAT BORROWERS ARE NAMED AS SUCH (Lauren, 2026-11-17).
+    `DealTerms.existing_borrower` — Section III's Relationship cell reads
+    "<loan type> to an Existing Borrower" instead of "<loan type>
+    Borrower". Default off, never set by extraction. South River lends to
+    the same athletes repeatedly (Porter's is a third facility), and the
+    cell is where a reader learns that. Locked by
+    `test_relationship_names_an_existing_borrower`.
+
+
+28. SECTION VI IN THE UNDERWRITER'S OWN WORDS (Lauren, 2026-11-17, from a
+    marked-up Porter memo). Two deal-terms fields let Section VI say what a
+    particular disbursement needs:
+    * `uses_lead` replaces the line ABOVE the table ("The funds are being
+      used for off-season training and business expenses.") — e.g. "Proceeds
+      retire the Lender's matured $2,025,000 April 2026 note in full and
+      fund the DDD insurance premium; the balance is disbursed to the
+      Borrower for business expenses."
+    * `uses_note` replaces the fine print BELOW it IN FULL, rule 24's
+      automatic paid-outside-closing sentence included — the underwriter
+      owns the whole paragraph, so nothing is appended underneath and
+      nothing is said twice. Keep the fee disclosure in the supplied text.
+    Blank leaves both exactly as they were. Also from the same mark-up, for
+    EVERY memo: the waterfall's first row reads "Loan Amount" (not "Gross
+    Loan Amount" — the Loan Documents' Memo of Settlement keeps that
+    wording), the closing row is "Net to be disbursed to Borrower (Est)",
+    additional costs print PARENTHESIZED like deductions (they reduce the
+    disbursement too), and a premium from `insurance_premium` is labelled
+    "DDD Insurance (Est)". Locked by the `test_section_vi_*` tests.
+
+
+30. THE MEMO TAB VERIFIES THE TEAM, NOT JUST THE SALARY (Lauren,
+    2026-11-25). The credit memo tab has cross-checked the guaranteed salary
+    and remaining value against Spotrac since 2026-08-25; it now also checks
+    the TEAM and LEAGUE, the check the Structure tab has run since
+    2026-08-14. `SALARY_CHECK_PROMPT` asks for the athlete's CURRENT team as
+    Spotrac lists it ("never a former team from a transaction history"), and
+    the payload carries `spotrac_team` / `doc_team` / `spotrac_league` /
+    `doc_league` with a `team_verdict` / `league_verdict` on the same
+    five-way scale as the salary's.
+    * THE TEAM IS VERIFICATION ONLY — it is NOT subject to rule 18's
+      Spotrac precedence. `apply_spotrac_precedence` touches the salary and
+      the remaining value and nothing else, so `Extraction.team` keeps what
+      the contract said and the underwriter takes Spotrac's value with the
+      "Use Spotrac team" button beside the field. A trade is a fact an
+      underwriter confirms, not one the builder decides: the memo prints the
+      team, and either source can be the stale one.
+    * The verdict is computed server-side in `build_team_check`, never by
+      the model — the model only reports what the page says. Two sources
+      word a club differently often enough that a strict compare would cry
+      wolf on nearly every deal, so `_same_team` counts three ways to agree:
+      identical once lowercased and de-punctuated; one name's words all
+      inside the other's ("Steelers" / "Pittsburgh Steelers", "Inter Miami"
+      / "Inter Miami CF"); or a shared LAST word, the nickname that actually
+      identifies a club ("LA Lakers" / "Los Angeles Lakers"). Two clubs
+      sharing a city still disagree — {new, york, giants} is not inside
+      {new, york, jets} and the nicknames differ — which is the catch this
+      exists for: a borrower traded since the contract was signed.
+    * `App.vue` mirrors `_same_team` in `sameTeam` so the two never disagree,
+      and recomputes the verdict against whatever is in the field right now,
+      the way the salary line already does. A page about a DIFFERENT person
+      nulls both team and league (prompt rule), which reads as "Spotrac gave
+      nothing", never as a mismatch.
+    Locked by the `test_team_*` / `test_the_same_club_*` /
+    `test_two_clubs_sharing_a_city_*` / `test_the_team_is_read_*` /
+    `test_spotrac_precedence_never_overwrites_the_team` tests.
 
 
 The Alvarado reference deal: $12,267,600 assets, $10,373,361 total liabilities,
