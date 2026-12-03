@@ -807,7 +807,38 @@ being root-caused; see `memo._render_pdf_subprocess`'s docstring for the story.
 
 Easiest: double-click **`Start Builder.bat`** in the repo root — it launches the
 backend and frontend in two minimized windows and opens http://localhost:5173.
-Keep those windows open while using the app; there is no auto-start on reboot.
+Keep those windows open while using the app. (`logs/start-servers.ps1`, run at
+logon via `start-servers.vbs` in the Startup folder, already starts both
+hidden, with output redirected to `logs/backend.{out,err}.log` — it skips
+whichever port is already listening, so a reboot brings the app up by itself.)
+
+THE BACKEND RELOADS ITSELF ON CODE CHANGES (Lauren, 2026-12-03). `run_local.py`
+passes the app as an import string with `reload=True, reload_dirs=["app"]`, so
+an edit under `backend/app/` restarts the server within a second. This was the
+single most expensive gap in the project: the server read the code once at
+startup, so on 2026-12-02/03 a Spotrac fix and an upload fix were both pushed,
+both tested green, and both invisible to the running app — the same failures
+kept reappearing on screen while the fixes sat on disk, because the process
+serving :8000 had started the previous morning. Two things to know:
+* THE INTERPRETER IS THE RISK, and it is the reason this file used to avoid
+  an import string at all: reload makes Uvicorn serve from a SUBPROCESS, and
+  `python -m uvicorn app.main:app` had been starting the server under the BASE
+  python, which lacks playwright (PDF export) and anthropic (extraction).
+  Both are imported LAZILY, so a wrong interpreter still answers `/docs` and
+  only fails at the first export or extraction — which is why that bug took
+  four investigations. Uvicorn spawns via multiprocessing's "spawn" context,
+  which launches `sys.executable`, so starting with `.venv\Scripts\python.exe`
+  keeps the server in the venv. `run_local` prints the interpreter it is
+  serving on as its first line, and
+  `test_a_spawned_child_keeps_the_venv_and_its_lazy_packages` asserts a
+  spawned child really can import both packages. Note that Windows reports a
+  venv process's `ExecutablePath` as the BASE binary — check `sys.prefix`, not
+  that, or you will chase a ghost.
+* A reload drops whatever request is in flight, so avoid editing `app/` while
+  a long extraction is running. `CMB_NO_RELOAD=1` restores the old
+  single-process behaviour; `CMB_PORT` moves it off :8000 so a second instance
+  can be started for testing without disturbing the one in use.
+Locked by `tests/test_run_local.py`.
 
 Manual:
 Backend:  see `backend/README.md` (uvicorn on :8000)
