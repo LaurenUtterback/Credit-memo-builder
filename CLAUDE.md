@@ -812,6 +812,15 @@ logon via `start-servers.vbs` in the Startup folder, already starts both
 hidden, with output redirected to `logs/backend.{out,err}.log` — it skips
 whichever port is already listening, so a reboot brings the app up by itself.)
 
+**`Restart Backend.bat`** (repo root) restarts ONLY the backend: it stops
+whatever holds :8000 and starts a fresh one, printing the old and new PIDs
+with their start times. Everything in it derives from the file's own location,
+so it works in any clone — `logs/` is git-ignored, so `start-servers.ps1` and
+the keep-alive task exist only on Lauren's machine, and the script falls back
+to launching `run_local.py` directly where they do not. Reach for it when a
+fix seems not to have taken effect: CLOSING THE BROWSER DOES NOTHING, because
+the browser is only a window onto a process that read the code at startup.
+
 THE BACKEND RELOADS ITSELF ON CODE CHANGES (Lauren, 2026-12-03). `run_local.py`
 passes the app as an import string with `reload=True, reload_dirs=["app"]`, so
 an edit under `backend/app/` restarts the server within a second. This was the
